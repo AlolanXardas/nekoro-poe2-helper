@@ -6,6 +6,27 @@ when idle) and has no ads.
 
 > Not affiliated with or endorsed by Grinding Gear Games.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/price.png" width="380" alt="Price check of a rare ring"><br>Price check of a rare item</td>
+    <td align="center"><img src="docs/screenshots/unique.png" width="380" alt="Price check of a unique with roll percentages"><br>Uniques: how good each roll is</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/history.png" width="380" alt="Price history"><br>Price history (compare ritual rewards)</td>
+    <td align="center"><img src="docs/screenshots/rates.png" width="380" alt="Currency rates"><br>Currency rates and converter</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/regex.png" width="380" alt="Stash search regex"><br>Stash and vendor search regex</td>
+    <td align="center"><img src="docs/screenshots/search.png" width="380" alt="Search a price by name"><br>Search a price by name</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/settings.png" width="380" alt="Settings"><br>Settings and Discord status</td>
+    <td align="center">Seller names in the pictures are made up.</td>
+  </tr>
+</table>
+
 ## A few words from me
 
 I made this for myself. It helps me more than PoE Overlay did, because it uses far fewer resources
