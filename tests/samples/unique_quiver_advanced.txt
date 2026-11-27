@@ -1,0 +1,27 @@
+Item Class: Quivers
+Rarity: Unique
+Blackgleam
+Fire Quiver
+--------
+Requires: Level 8
+--------
+Item Level: 81
+--------
+{ Implicit Modifier — Damage, Elemental, Fire, Attack }
+Adds 3 to 5 Fire damage to Attacks
+--------
+{ Unique Modifier — Damage, Elemental, Fire, Attack }
+Adds 5(3-5) to 8(6-9) Fire damage to Attacks
+{ Unique Modifier — Mana }
++35(30-50) to maximum Mana
+{ Unique Modifier — Elemental, Fire, Ailment }
+50% increased Flammability Magnitude
+{ Unique Modifier — Elemental, Fire, Attack }
+Attacks Gain 5(5-10)% of Damage as Extra Fire Damage
+{ Unique Modifier }
+Projectiles Pierce all Ignited enemies — Unscalable Value
+--------
+Molten feathers, veiled spark,
+Hissing arrows from the dark.
+--------
+Can only be equipped if you are wielding a Bow.

@@ -1,0 +1,29 @@
+Item Class: Gloves
+Rarity: Unique
+Grip of Winter
+Firm Bracers
+--------
+Quality: +20% (augmented)
+Evasion Rating: 52 (augmented)
+--------
+Requires: Level 11, 16 Dex
+--------
+Sockets: S 
+--------
+Item Level: 22
+--------
++6 to Intelligence (rune)
+--------
+{ Unique Modifier — Evasion }
+41(30-50)% increased Evasion Rating
+{ Unique Modifier — Damage, Elemental, Cold, Attack }
+Adds 5(3-5) to 7(6-8) Cold damage to Attacks
+{ Unique Modifier — Elemental, Cold, Ailment }
+48(40-50)% increased Freeze Buildup
+{ Unique Modifier — Elemental, Cold, Ailment }
+26(20-30)% increased Magnitude of Chill you inflict
+{ Unique Modifier — Elemental, Cold, Resistance }
++30(20-30)% to Cold Resistance
+--------
+After the eruption, the skies turned grey,
+ash began to fall, and a chill set in...

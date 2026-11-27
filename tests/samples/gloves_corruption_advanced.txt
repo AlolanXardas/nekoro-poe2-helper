@@ -1,0 +1,33 @@
+Item Class: Gloves
+Rarity: Rare
+Foe Fist
+Sirenscale Gloves
+--------
+Quality: +20% (augmented)
+Energy Shield: 283 (augmented)
+--------
+Requires: Level 80, 101 Int
+--------
+Sockets: S 
+--------
+Item Level: 83
+--------
+{ Corruption Enhancement — Damage, Elemental, Cold }
+Damage Penetrates 14(10-15)% Cold Resistance
+--------
+20% increased Armour, Evasion and Energy Shield (rune)
+--------
+{ Prefix Modifier "Indomitable" (Tier: 2) — Energy Shield }
+89(80-91)% increased Energy Shield
+{ Prefix Modifier "Blazing" (Tier: 1) — Energy Shield }
++59(48-60) to maximum Energy Shield
+{ Prefix Modifier "Opalescent" (Tier: 3) — Mana }
++81(80-89) to maximum Mana
+{ Suffix Modifier "of the Savant" (Tier: 2) — Attribute }
++29(28-30) to Intelligence
+{ Suffix Modifier "of the Furnace" (Tier: 4) — Elemental, Fire, Resistance }
++27(26-30)% to Fire Resistance
+{ Suffix Modifier "of Archaeology" (Tier: 1) }
+15(15-18)% increased Rarity of Items found
+--------
+Corrupted

@@ -1,0 +1,24 @@
+Item Class: Rings
+Rarity: Rare
+Woe Spiral
+Sapphire Ring
+--------
+Requires: Level 60
+--------
+Item Level: 81
+--------
+{ Implicit Modifier — Elemental, Cold, Resistance }
++20(20-30)% to Cold Resistance (implicit)
+--------
+{ Prefix Modifier "Robust" (Tier: 3) — Life }
++78(70-84) to maximum Life
+{ Prefix Modifier "Opalescent" (Tier: 6) — Mana }
++81(80-89) to maximum Mana
+{ Suffix Modifier "of the Prism" (Tier: 4) — Elemental, Fire, Cold, Lightning, Resistance }
++8(6-8)% to all Elemental Resistances
+{ Suffix Modifier "of Magma" (Tier: 2) — Elemental, Fire, Resistance }
++37(36-40)% to Fire Resistance
+{ Suffix Modifier "of the Lightning" (Tier: 2) — Elemental, Lightning, Resistance }
++40(36-40)% to Lightning Resistance
+--------
+Corrupted

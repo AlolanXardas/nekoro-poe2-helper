@@ -1,0 +1,20 @@
+Item Class: Gloves
+Rarity: Rare
+Grim Grip
+Stocky Mitts
+--------
+Armour: 120 (augmented)
+--------
+Requires: Level 45, 60 Str
+--------
+Sockets: S 
+--------
+Item Level: 70
+--------
++10% to Fire Resistance (rune)
+--------
++45 to Armour
+Adds 3 to 6 Physical Damage to Attacks
++30 to maximum Life
+12% reduced Attack Speed
++20% to Cold Resistance

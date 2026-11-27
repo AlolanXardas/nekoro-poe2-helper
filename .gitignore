@@ -1,0 +1,15 @@
+# personal settings and data, made on the first run
+config.json
+cache/
+logs/
+.write_test
+
+# build output (tools/build_release.py)
+build/
+dist/
+
+__pycache__/
+*.pyc
+
+# private development notes
+CLAUDE.md
