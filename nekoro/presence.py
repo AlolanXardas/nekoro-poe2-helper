@@ -72,7 +72,7 @@ ASSETS_URL = "https://discord.com/api/v10/oauth2/applications/{}/assets"  # publ
 ASSETS_S = 600
 # Link buttons under the status: Discord shows them to others, not to yourself; at most 2, text up to 32 characters.
 DEFAULT_BUTTONS = [
-    ("Nekoro PoE2 Helper", "https://gh.ali360.cloudns.ch/AlolanXardas/nekoro-poe2-helper"),
+    ("Nekoro PoE2 Helper", "https://github.com/AlolanXardas/nekoro-poe2-helper"),
     ("Discord", "https://discord.gg/QxRtHCJ57R"),
 ]
 

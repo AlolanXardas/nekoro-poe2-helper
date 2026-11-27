@@ -53,7 +53,7 @@ FONT, FONT_B, FONT_S = ("Segoe UI", 10), ("Segoe UI", 10, "bold"), ("Segoe UI", 
 FONT_BIG = ("Segoe UI", 14, "bold")
 
 DISCORD_URL = "https://discord.gg/QxRtHCJ57R"  # questions, problems, ideas
-GITHUB_URL = "https://gh.ali360.cloudns.ch/AlolanXardas/nekoro-poe2-helper"
+GITHUB_URL = "https://github.com/AlolanXardas/nekoro-poe2-helper"
 # Donation page; its button in the "about" tab shows only when this is set.
 DONATE_URL = "https://streamelements.com/alolanxardas/tip"
 # key, icon (Segoe Fluent Icons / Segoe MDL2 Assets code point), tooltip
