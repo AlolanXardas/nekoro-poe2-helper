@@ -1,4 +1,5 @@
-"""Nekoro PoE2 Helper: price checks, currency rates, stash regex and a Discord status for Path of Exile 2."""
+"""Nekoro PoE2 Helper: price checks, market search, currency rates, stash regex and a Discord status for Path of
+Exile 2."""
 import ctypes
 import logging
 import os

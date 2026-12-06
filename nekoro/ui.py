@@ -1,6 +1,7 @@
 """The program's window and logic: clipboard watcher, the panel (a view on the left: price, history, search,
-currency rates, regex, settings, about) and its square tool buttons on the right. New tools go into TOOLS,
-not into new shortcuts."""
+market search, currency rates, regex, settings, about) and its square tool buttons on the right, watched market
+searches. New tools go into TOOLS, not into new shortcuts."""
+import copy
 import ctypes
 import ctypes.wintypes
 import json
@@ -17,15 +18,20 @@ import webbrowser
 from collections import Counter
 from dataclasses import dataclass
 
-from .data import Prices, load_stats, load_uniques, resolve_league, site_url
+from .data import (Prices, load_filter_groups, load_item_names, load_stats, load_uniques, resolve_league, site_url,
+                   stat_choices)
 from .item import Item, parse_item
-from .keys import CopyKeyWatcher
+from .market import (GROUP_HELP, GROUP_TYPES, GROUP_VALUE, WEIGHTED, LinkError, blank_query, clean, describe, is_empty,
+                     link, needs_login, preset_query, read_link, request)
+from .keys import CopyKeyWatcher, combo_text, is_game
 from .matcher import GOOD_ROLL, StatMatcher, apply_defaults
 from . import __version__
 from . import regex as stash_regex
 from .net import LIMITER, RateLimitError
 from .presence import DEFAULT_BUTTONS, Presence
-from .trade import TYPICAL_OF, Options, age, analyze, build_query, estimate, search
+from .presets import Presets
+from .trade import TYPICAL_OF, Options, Result, age, analyze, build_query, estimate, fetch_listings, search, search_ids
+from .watch import DEFAULT_MINUTES, MIN_MINUTES, WATCH_MAX, Watcher
 from .tray import TrayIcon
 
 user32 = ctypes.windll.user32
@@ -38,12 +44,23 @@ SAME_SEARCH_S = 60  # ...even when asked for with the Search button
 HISTORY_MAX = 50
 NAMES_S = 3600  # names for the search view are loaded again after this
 EMPTY_COPY_WAIT_MS = 400  # Ctrl+C in game that copied nothing within this time opens the search
+COPY_KEY_S = 2  # an item copied this soon after a copy key in game was copied with that key
 RETRY_LOAD_MS = 60_000  # trade data that could not load (e.g. no internet yet at start) is tried again after this
 POKE_DELAY_MS = 1500  # Discord settings typed in a field: the status changes once typing stops
+PANEL_W, PANEL_H = 490, 600  # default size of the view area (at 100% scaling); taller views scroll
+MIN_W, MIN_H = 440, 300  # the smallest size it can be dragged to (narrower would cut off the settings;
+# the height is also never below the tool column's, about 460)
+WATCH_TICK_MS = 60_000  # watched market searches: how often the program looks whether one is due
+LEAGUE_CHECK_MS = 3_600_000  # "auto" league: the league list is checked again this often (a new league starts)
 
-BG, PANEL, FG, DIM, ACCENT = "#1b1b1f", "#26262c", "#dcdcdc", "#85858d", "#c8a85a"
-TOOL_BG, TOOL_HOVER, TOOL_OFF = "#303037", "#3d3d46", "#4f4f57"
+FG, ACCENT = "#dcdcdc", "#c8a85a"
 WARN, LOW = "#e8a04c", "#d9776b"
+# Window colour (Settings > Appearance): any colour, given as #rrggbb; the stripes are a darker shade of it.
+DEFAULT_COLOR = "#2a1f3d"  # purple
+MAX_LIGHTNESS = 70  # lighter colours are darkened to this (0-255), or the light text would be hard to read
+# set by apply_theme() from the chosen colour
+BG = STRIPE = PANEL = DIM = TOOL_BG = TOOL_HOVER = TOOL_OFF = None
+STRIPES = True  # alternating lighter and darker rows
 RARITY_COLORS = {
     "Rare": "#ffff77", "Unique": "#c87a3a", "Magic": "#8888ff", "Normal": "#c8c8c8",
     "Gem": "#1ba29b", "Currency": "#aa9e82",
@@ -51,6 +68,74 @@ RARITY_COLORS = {
 TAG_COLORS = {"P": "#7fb2ff", "S": "#ffb27f", "Total": "#9be29b"}
 FONT, FONT_B, FONT_S = ("Segoe UI", 10), ("Segoe UI", 10, "bold"), ("Segoe UI", 9)
 FONT_BIG = ("Segoe UI", 14, "bold")
+
+
+
+def mix(color, other, share):
+    """color moved share (0..1) of the way towards other; both "#rrggbb"."""
+    a = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(other[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * share):02x}" for x, y in zip(a, b))
+
+
+def parse_color(text):
+    """"#rrggbb" (also without "#", or "#rgb") in lower case, or None."""
+    text = (text or "").strip().lstrip("#").lower()
+    if len(text) == 3:
+        text = "".join(c * 2 for c in text)
+    if len(text) != 6 or any(c not in "0123456789abcdef" for c in text):
+        return None
+    return "#" + text
+
+
+def lightness(color):
+    r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def window_color(text):
+    """The colour the panel really uses for this setting: a valid colour, darkened if too light."""
+    color = parse_color(text) or DEFAULT_COLOR
+    light = lightness(color)
+    if light > MAX_LIGHTNESS:
+        color = mix(color, "#000000", 1 - MAX_LIGHTNESS / light)
+    return color
+
+
+def apply_theme(color, stripes=True):
+    """Sets the colours every view is built with (views built before keep their colours: rebuild them)."""
+    global BG, STRIPE, PANEL, DIM, TOOL_BG, TOOL_HOVER, TOOL_OFF, STRIPES
+    base = window_color(color)
+    BG = base
+    STRIPE = mix(base, "#000000", 0.38)
+    PANEL = mix(base, "#ffffff", 0.07)  # fields, buttons, the tool column
+    TOOL_BG = mix(base, "#ffffff", 0.10)
+    TOOL_HOVER = mix(base, "#ffffff", 0.18)
+    TOOL_OFF = mix(base, "#ffffff", 0.27)
+    DIM = mix(FG, base, 0.42)
+    STRIPES = bool(stripes)
+    CHECK_STYLE.update(bg=BG, activebackground=BG, selectcolor=PANEL)
+
+
+def row_color(i):
+    """Background of the i-th row of a list: darker and lighter by turns (stripes off: plain)."""
+    return STRIPE if STRIPES and i % 2 == 0 else BG
+
+
+def stripe_row(grid, row, columns, i):
+    """Paints grid row `row` (all `columns`) as the i-th stripe; returns the colour for its widgets."""
+    color = row_color(i)
+    if color != BG:
+        band = tk.Frame(grid, bg=color)
+        band.grid(row=row, column=0, columnspan=columns, sticky="nsew")
+        band.lower()
+    return color
+
+
+def check_style(color):
+    """Checkbox colours on a stripe of this colour."""
+    return dict(CHECK_STYLE, bg=color, activebackground=color)
+
 
 DISCORD_URL = "https://discord.gg/QxRtHCJ57R"  # questions, problems, ideas
 GITHUB_URL = "https://github.com/AlolanXardas/nekoro-poe2-helper"
@@ -61,6 +146,7 @@ TOOLS = [
     ("price", "", "Price of the last item"),
     ("history", "", "Price history (this session)"),
     ("search", "", "Search a price by name"),
+    ("mods", "\uE728", "Market search (like in game) and saved searches"),
     ("rates", "", "Currency rates"),
     ("regex", "", "Stash search regex"),
     ("browser", "", "Open in browser (trade site)"),
@@ -92,6 +178,10 @@ REGEX_HELP = (
     "The game reads at most 250 characters."
 )
 SETTINGS_HELP = (
+    "Keys: the game copies an item with Ctrl+C (Ctrl+Alt+C adds the mod tiers);\n"
+    "the program reads the copy and checks its price. 'Only Ctrl+Alt+C' lets you copy\n"
+    "items with Ctrl+C without a price check (no trade site search).\n"
+    "The panel key is only listened to: the game gets it too.\n"
     "Discord status: your Discord profile shows that you play Path of Exile 2,\n"
     "with your class or ascendancy and its picture, level and area.\n"
     "The character changes when another of yours levels up or dies: the game\n"
@@ -109,11 +199,22 @@ RATES_HELP = (
     "Grey rows are rarely traded: their rate is less reliable.\n"
     "Scroll the list with the mouse wheel."
 )
+MODS_HELP = (
+    "Built like the Market in game: the same filters and names.\n"
+    "Search Items: an item name or base type (empty = any item).\n"
+    "Stat groups: And = every stat, Not = none of them, If = only checked when the item has the stat, "
+    "Count = at least Min of them, Weighted Sum = values times weights added up (opens in your browser: "
+    "the trade site needs a login for it). Untick a stat or a group to keep it without using it.\n"
+    "Trade link: paste a link from the trade site to load that search. Open in browser shows this search there.\n"
+    "Saved: your searches; Watch on one shows a note when a new listing appears.\n"
+    "In a price check, 'To market search' brings that item's search here."
+)
 SEARCH_HELP = (
     "Type part of a name: currency, omens, runes, fragments,\n"
     "or any unique item. Several words: all must match.\n"
     "Up/Down picks, Enter or double click shows the price.\n"
-    "In game, Ctrl+C where there is no item opens this search."
+    "In game, Ctrl+C where there is no item opens this search\n"
+    "(or your own panel key, see Settings > Keys)."
 )
 
 ACCOUNT_HINT = "AccountName#Tag"  # shown in the empty account field; never sent to Discord
@@ -144,7 +245,19 @@ DEFAULT_CONFIG = {
     "discord_button2_text": DEFAULT_BUTTONS[1][0],
     "discord_button2_link": DEFAULT_BUTTONS[1][1],
     "client_log": "auto",  # path of the game's logs\Client.txt, "auto" = usual Steam / standalone places
+    "panel_width": PANEL_W,  # size of the panel's view area at 100% scaling (drag an edge or corner to change)
+    "panel_height": PANEL_H,
+    "window_color": DEFAULT_COLOR,  # inside of the panel, #rrggbb (too light colours are darkened)
+    "stripes": True,  # alternating lighter and darker rows
+    # Settings > Keys. Price check on items copied with: "both" Ctrl+Alt+C and Ctrl+C, "advanced" Ctrl+Alt+C only,
+    # "plain" Ctrl+C only (the game copies the item; the program only reads the copy)
+    "price_check_keys": "both",
+    "empty_copy_opens": True,  # Ctrl+C in game where there is no item opens the search
+    "open_key": None,  # own key that opens and closes the panel: {"vk", "ctrl", "alt", "shift", "name"}
+    "watch_minutes": DEFAULT_MINUTES,  # watched market searches (Saved tab) are checked this often
+    "watch_sound": True,  # a sound with the note about new listings
 }
+PRICE_KEYS = [("both", "Ctrl+Alt+C or Ctrl+C"), ("advanced", "Only Ctrl+Alt+C"), ("plain", "Only Ctrl+C")]
 
 
 @dataclass
@@ -178,6 +291,7 @@ def load_config(path):
             logging.exception("Bad config, using defaults")
             return config
     config.update(saved)
+    config.pop("theme", None)  # 1.1.0 test builds had named themes; the colour is "window_color" now
     try:
         config["listings"] = max(1, min(10, int(config["listings"])))  # the trade site fetches up to 10 at once
     except (TypeError, ValueError):
@@ -220,7 +334,11 @@ class App:
         os.makedirs(self.cache_dir, exist_ok=True)
         os.makedirs(self.logs_dir, exist_ok=True)
         self.config_path = os.path.join(data_dir, "config.json")
+        self.presets = Presets(os.path.join(data_dir, "presets.json"))
+        self._stat_list = None  # every searchable mod, for the market search
+        self.market_data = None  # (filter groups, item names) for the market search, once loaded
         self.config = load_config(self.config_path)
+        apply_theme(self.config.get("window_color"), self.config.get("stripes", True))
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("Nekoro PoE2 Helper")
@@ -246,7 +364,11 @@ class App:
                              lambda: self.events.put(("ui", self._tray_click)),
                              lambda: self.events.put(("ui", self._check_clipboard)))
         self.keys = CopyKeyWatcher(
-            lambda game, seq: self.events.put(("ui", lambda: self._on_copy_key(game, seq))))
+            lambda game, seq, alt: self.events.put(("ui", lambda: self._on_copy_key(game, seq, alt))),
+            lambda front: self.events.put(("ui", lambda: self._on_open_key(front))))
+        self.keys.open_key = self.config.get("open_key") or None
+        self.last_copy_key = None  # (time, Alt held) of the last Ctrl+C in game
+        self.capturing_key = False  # Settings waits for a key: Esc must not close the panel
         self.presence = Presence(self.config, self.cache_dir)
         self.matcher = self.league = self.prices = None
         self.load_error = None
@@ -261,15 +383,31 @@ class App:
         self.poke_job = None
         self.pointer_polling = False
         self.clip_seq = user32.GetClipboardSequenceNumber()
-        LIMITER.load(os.path.join(self.cache_dir, "trade_blocked_until.txt"))
+        LIMITER.load(os.path.join(self.cache_dir, "trade_blocked_until.txt"),
+                     os.path.join(self.cache_dir, "trade_requests.json"))
         LIMITER.on_wait = lambda seconds: self.events.put(("ui", lambda: self._show_wait(seconds)))
         threading.Thread(target=self._load, daemon=True).start()
         log.info("Clipboard listener: %s, copy key listener: %s", "on" if self.tray.listening else "off, polling",
                  "on" if self.keys.listening else "off")
         self.root.after(200, self._poll_clipboard)
         self.pump_job = self.root.after(50, self._pump)
-        self.toast("Nekoro PoE2 Helper is running.\nCopy an item in game with Ctrl+Alt+C.\n"
-                   "Ctrl+C where there is no item opens the search.")
+        self.root.after(LEAGUE_CHECK_MS, self._check_league)
+        self.watcher = Watcher(os.path.join(self.cache_dir, "watch_seen.json"))
+        self.watch_busy = False
+        self.watch_found = {}  # saved search name -> Result with its new listings (shown when the note is clicked)
+        self.root.after(WATCH_TICK_MS, self._watch_tick)
+        self.toast(self.start_text())
+
+    def start_text(self):
+        cfg = self.config
+        lines = ["Nekoro PoE2 Helper is running.",
+                 "Price check: copy an item in game with " + dict(PRICE_KEYS).get(cfg.get("price_check_keys"),
+                                                                                  PRICE_KEYS[0][1]) + "."]
+        if cfg.get("empty_copy_opens", True):
+            lines.append("Ctrl+C where there is no item opens the search.")
+        if cfg.get("open_key"):
+            lines.append(f"{combo_text(cfg['open_key'])} opens and closes the panel.")
+        return "\n".join(lines)
 
     def run(self):
         self.root.mainloop()
@@ -289,8 +427,28 @@ class App:
     def _load(self):
         self.loading = True
         try:
-            matcher = StatMatcher(load_stats(self.cache_dir))
             league = resolve_league(self.cache_dir, self.config["league"])
+            # another league than last time (a new one started): new mods and uniques may exist, load them anew
+            last_path = os.path.join(self.cache_dir, "last_league.txt")
+            try:
+                with open(last_path, encoding="utf-8") as f:
+                    last = f.read().strip()
+            except OSError:
+                last = None
+            fresh = last is not None and last != league
+            if fresh:
+                log.info("League changed from %s to %s: loading mods and uniques anew", last, league)
+                self.names = None
+                self._stat_list = None
+                self.market_data = None
+            matcher = StatMatcher(load_stats(self.cache_dir, 0 if fresh else 86400))
+            if fresh:
+                load_uniques(self.cache_dir, 0)
+            try:
+                with open(last_path, "w", encoding="utf-8") as f:
+                    f.write(league)
+            except OSError:
+                pass
             prices = Prices(league)
             prices.refresh()
             self.events.put(("ready", (matcher, league, prices)))
@@ -399,11 +557,27 @@ class App:
             text = self.root.clipboard_get()
         except tk.TclError:
             text = None
-        if text and text.startswith("Item Class:"):
+        if text and text.startswith("Item Class:") and self._wanted_copy():
             self._on_item(text)
 
-    def _on_copy_key(self, game, seq):
+    def _wanted_copy(self):
+        """Settings > Keys can limit price checks to Ctrl+Alt+C or to Ctrl+C. An item copied without a copy key
+        in game just before (another program, the keyboard hook off) is always checked."""
+        mode = self.config.get("price_check_keys", "both")
+        last = self.last_copy_key
+        if mode == "both" or last is None or time.monotonic() - last[0] > COPY_KEY_S:
+            return True
+        alt = last[1]
+        if (mode == "advanced" and not alt) or (mode == "plain" and alt):
+            log.info("Item copied with %s: no price check (Settings > Keys)", "Ctrl+Alt+C" if alt else "Ctrl+C")
+            return False
+        return True
+
+    def _on_copy_key(self, game, seq, alt=False):
         """Ctrl+C in game: when the game copies nothing (no item under the cursor), open the search."""
+        self.last_copy_key = (time.monotonic(), alt)
+        if not self.config.get("empty_copy_opens", True):
+            return
 
         def check():
             if user32.GetClipboardSequenceNumber() == seq:
@@ -411,6 +585,24 @@ class App:
                 self.open_search(game)
 
         self.root.after(EMPTY_COPY_WAIT_MS, check)
+
+    def _on_open_key(self, front):
+        """The own panel key (Settings > Keys): opens the panel on the search over the game, closes it when it is
+        open. Ignored while another program is in front, so it does not get in the way there."""
+        if self.capturing_key:
+            return
+        panel = self.panel if self.panel and self.panel.win.winfo_exists() else None
+        mine = False
+        if panel is not None:
+            try:
+                mine = front == int(panel.win.wm_frame(), 16)
+            except (ValueError, tk.TclError):
+                pass
+        if panel is not None and (mine or is_game(front)):
+            self.close_panel("panel key")
+        elif is_game(front):
+            log.info("Panel key in game: search opened")
+            self.open_search(front)
 
     def _on_item(self, text):
         try:
@@ -466,6 +658,16 @@ class App:
         panel.bring_to_front()
         panel.search.focus()
 
+    def stat_list(self):
+        """[(text, group, id)] of every mod the trade site knows (from the cached stat list)."""
+        if self._stat_list is None:
+            try:
+                self._stat_list = stat_choices(load_stats(self.cache_dir))
+            except Exception:
+                log.exception("Stat list for the market search failed")
+                return []
+        return self._stat_list
+
     def open_settings(self):
         new = self.panel is None or not self.panel.win.winfo_exists()
         self._get_panel().show_tool("settings", place=new)
@@ -483,16 +685,74 @@ class App:
                 self.root.after_cancel(self.poke_job)
             self.poke_job = self.root.after(POKE_DELAY_MS, self.presence.poke)
 
+    def set_look(self, key, value):
+        """Window colour or stripes changed: the panel is built anew in the new colours, at the same place."""
+        if self.config.get(key) == value:
+            return
+        self.set_config(key, value)
+        apply_theme(self.config.get("window_color"), self.config.get("stripes", True))
+        self.root.after(10, self.rebuild_panel)
+
+    def rebuild_panel(self, view="settings"):
+        """Builds the panel anew (new colours, new width) at the same place, showing `view` again."""
+        old = self.panel
+        if old is None or not old.win.winfo_exists():
+            return
+        old.win.update_idletasks()
+        x, y, old_w = old.win.winfo_x(), old.win.winfo_y(), old.win.winfo_width()
+        anchor, game = old.anchor_right, old.game_hwnd
+        shown = None  # the last price, shown again from the history without a new search
+        if old.price is not None:
+            key = old.price.item.raw or ("name", old.price.item.name)
+            shown = next((e for e in self.history if e.key == key), None)
+        draft = old.mods.read() if old.mods is not None else None  # a market search being edited, maybe unsaved
+        old.had_focus = False  # no focus change: the panel comes back at once
+        old.close()
+        self.panel = None
+        panel = self._get_panel(game)
+        if shown is not None:
+            panel.show_price(shown.item, shown.stats, place=False, stored=shown)
+        if draft is not None:
+            panel.show_mods(draft)
+        if view in ("settings", "about"):
+            panel.show_tool(view)
+        elif view != "price" or shown is None:
+            panel._tool(view if view != "price" else "settings")
+        panel.win.update_idletasks()
+        w, h = panel.win.winfo_reqwidth(), panel.win.winfo_reqheight()
+        panel.anchor_right = anchor
+        panel._move(x + (old_w - w if anchor else 0), y, w, h)
+
     def change_league(self, league):
         if league == self.config.get("league"):
             return
         self.set_config("league", league)
+        self._reload_league()
+        self.toast(f"Loading prices for league: {league}…", 2500)
+
+    def _reload_league(self):
         self.recent.clear()
+        self.names = None
         self.matcher = self.league = self.prices = None
         self.busy += 1
         self.loading = True
         threading.Thread(target=self._load, daemon=True).start()
-        self.toast(f"Loading prices for league: {league}…", 2500)
+
+    def _check_league(self):
+        """"auto" league: once an hour the trade site's league list is read again; a new league (1.0 started)
+        replaces the old one without a restart."""
+        self.root.after(LEAGUE_CHECK_MS, self._check_league)
+        if self.config.get("league") != "auto" or self.loading or not self.league:
+            return
+
+        def done(league, err):
+            if err or not league or league == self.league or self.config.get("league") != "auto":
+                return
+            log.info("New league in the list: %s (was %s)", league, self.league)
+            self._reload_league()
+            self.toast(f"New league: {league}.\nPrices now come from it.", 6000)
+
+        self.run_bg(lambda: resolve_league(self.cache_dir, "auto"), done)
 
     def open_rates(self):
         if self.prices is None:
@@ -531,6 +791,86 @@ class App:
         if self.panel and self.panel.history and self.panel.view is self.panel.history:
             self.panel.history.render()
 
+    # watched market searches ---------------------------------------------------------------------------------------
+    def watched(self):
+        return [p for p in self.presets.data["mods"] if p.get("watch")]
+
+    def _watch_tick(self):
+        """Once a minute: checks the watched search that is due, if the trade limit has room for it."""
+        self.root.after(WATCH_TICK_MS, self._watch_tick)
+        if self.watch_busy or self.prices is None or self.loading:
+            return
+        watched = self.watched()
+        if not watched:
+            return
+        try:
+            minutes = max(MIN_MINUTES, float(self.config.get("watch_minutes") or DEFAULT_MINUTES))
+        except (TypeError, ValueError):
+            minutes = DEFAULT_MINUTES
+        name = self.watcher.due([p["name"] for p in watched], time.time(), minutes * 60)
+        if name is None or not LIMITER.headroom("search"):
+            return
+        preset = next(p for p in watched if p["name"] == name)
+        query = preset_query(preset)
+        if needs_login(query) or is_empty(query):
+            self.watcher.checked(name)
+            return
+        payload = request(query)
+        key = self.league + json.dumps(payload, sort_keys=True)
+        league, prices = self.league, self.prices
+        self.watch_busy = True
+        log.info("Watch '%s': checking", name)
+
+        def searched(found, err):
+            if err or not found:
+                self.watch_busy = False
+                self.watcher.checked(name)
+                log.info("Watch '%s' failed: %s", name, err)
+                return
+            ids = found.get("result", [])
+            new = self.watcher.update(name, key, ids)
+            if not new:
+                self.watch_busy = False
+                return
+            log.info("Watch '%s': %d new listings", name, len(new))
+            self.run_bg(lambda: fetch_listings(new[:10], found["id"], prices),
+                        lambda listings, e: self._watch_found(name, found, new, listings, e))
+
+        self.run_bg(lambda: search_ids(league, payload), searched)
+
+    def _watch_found(self, name, found, new, listings, err):
+        self.watch_busy = False
+        listings = sorted(listings or [], key=lambda l: (l.exalted is None, l.exalted or 0))
+        result = Result(found["id"], len(new), listings)
+        self.watch_found[name] = result
+        lines = [f"New on the market: {name}",
+                 f"{len(new)} new listing{'s' if len(new) != 1 else ''}"
+                 + (f", from {self.prices.format_exalted(listings[0].exalted)}"
+                    if listings and listings[0].exalted is not None else "")]
+        if listings and listings[0].item:
+            lines.append(listings[0].item)
+        lines.append("Click to see them.")
+        if self.config.get("watch_sound", True):
+            try:
+                import winsound
+                winsound.MessageBeep(0x40)  # the Windows "information" sound
+            except Exception:
+                pass
+        self.toast("\n".join(lines), 20000, on_click=lambda: self.show_watch(name))
+
+    def show_watch(self, name):
+        preset = self.presets.get("mods", name)
+        if preset is None:
+            return
+        new = self.panel is None or not self.panel.win.winfo_exists()
+        panel = self._get_panel()
+        panel.show_mods(preset)
+        if new:
+            panel.place_at_cursor()
+        result = self.watch_found.get(name)
+        if result is not None:
+            panel.mods.show_new(result)
+
     def _show_wait(self, seconds):
         if self.panel and self.panel.price and self.panel.price.alive():
             self.panel.price.show_wait(seconds)
@@ -543,13 +883,15 @@ class App:
         self.panel.check_pointer(*self.root.winfo_pointerxy())
         self.root.after(150, self._poll_pointer)
 
-    def toast(self, text, ms=4000):
+    def toast(self, text, ms=4000, on_click=None):
         win = tk.Toplevel(self.root, bg=ACCENT)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        tk.Label(win, text=text, bg=PANEL, fg=FG, font=FONT, justify="left", padx=12, pady=8).pack(
-            padx=1, pady=1
-        )
+        label = tk.Label(win, text=text, bg=PANEL, fg=FG, font=FONT, justify="left", padx=12, pady=8)
+        label.pack(padx=1, pady=1)
+        if on_click is not None:
+            label.config(cursor="hand2")
+            label.bind("<ButtonRelease-1>", lambda e: (win.destroy(), on_click()))
         win.update_idletasks()
         left, top, right, bottom = 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry(f"+{right - win.winfo_reqwidth() - 24}+{bottom - win.winfo_reqheight() - 64}")
@@ -559,9 +901,10 @@ class App:
 class ToolButton:
     """Square icon button for the panel's right column; the name shows when the mouse rests on it."""
 
-    def __init__(self, parent, app, icon, tip, command):
+    def __init__(self, parent, app, icon, tip, command, hover=None):
         size = round(34 * app.scale)
         self.tip, self.command = tip, command
+        self.hover_bg = hover  # None: the usual hover colour
         self.enabled, self.active, self.hover = True, False, False
         self.tip_win = self.tip_job = None
         c = self.canvas = tk.Canvas(parent, width=size, height=size, bg=TOOL_BG, highlightthickness=0, bd=0,
@@ -577,7 +920,7 @@ class ToolButton:
         self._paint()
 
     def _paint(self):
-        self.canvas.config(bg=TOOL_HOVER if self.hover and self.enabled else TOOL_BG,
+        self.canvas.config(bg=(self.hover_bg or TOOL_HOVER) if self.hover and self.enabled else TOOL_BG,
                            cursor="hand2" if self.enabled else "arrow")
         color = TOOL_OFF if not self.enabled else ACCENT if self.active else FG
         self.canvas.itemconfig(self.text, fill=color)
@@ -621,12 +964,91 @@ class ToolButton:
             self.tip_win = None
 
 
+class ScrollArea:
+    """A fixed-size area whose content scrolls up and down; the thin scrollbar shows only when needed."""
+
+    BAR = 8
+
+    def __init__(self, parent, width, height):
+        self.width, self.height = width, height
+        self.outer = tk.Frame(parent, bg=BG)
+        self.canvas = tk.Canvas(self.outer, width=width, height=height, bg=BG, highlightthickness=0, bd=0,
+                                yscrollincrement=20)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.bar = tk.Canvas(self.outer, width=self.BAR, height=height, bg=BG, highlightthickness=0, bd=0)
+        self.bar.pack(side="left", fill="y")
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self.item = self.canvas.create_window(0, 0, window=self.inner, anchor="nw", width=width)
+        self.inner.bind("<Configure>", lambda e: self._update())
+        self.canvas.bind("<Configure>", lambda e: self._update())  # may be stretched taller than asked
+        self.bar.bind("<Button-1>", self._drag)
+        self.bar.bind("<B1-Motion>", self._drag)
+        self.thumb = None
+
+    def _shown_height(self):
+        """The height really shown: the tool column can stretch the area taller than it was asked to be."""
+        return max(self.height, self.canvas.winfo_height())
+
+    def _update(self):
+        h = max(self.inner.winfo_reqheight(), self._shown_height())
+        self.canvas.configure(scrollregion=(0, 0, self.width, h))
+        if h <= self._shown_height():
+            self.canvas.yview_moveto(0)
+        self._paint()
+
+    def _paint(self):
+        self.bar.delete("all")
+        top, bottom = self.canvas.yview()
+        if bottom - top >= 0.999:
+            return
+        h = self._shown_height()
+        self.bar.create_rectangle(2, top * h, self.BAR - 1, max(bottom * h, top * h + 20), fill=TOOL_HOVER,
+                                  outline="")
+
+    def _drag(self, event):
+        top, bottom = self.canvas.yview()
+        if bottom - top >= 0.999:
+            return
+        self.canvas.yview_moveto(max(0.0, event.y / self._shown_height() - (bottom - top) / 2))
+        self._paint()
+
+    def resize(self, width, height):
+        self.width, self.height = width, height
+        self.canvas.configure(width=width, height=height)
+        self.bar.configure(height=height)
+        self.canvas.itemconfigure(self.item, width=width)
+        self._update()
+
+    def scroll(self, units):
+        top, bottom = self.canvas.yview()
+        if bottom - top < 0.999:
+            self.canvas.yview_scroll(units, "units")
+            self._paint()
+
+    def top(self):
+        self.canvas.yview_moveto(0)
+        self._paint()
+
+    def see(self, widget):
+        """Scrolls so the widget is near the top (e.g. results under a long form, with the listings below it)."""
+        self.inner.update_idletasks()
+        self._update()  # the scroll region of the content as it is now (the Configure event comes later)
+        total = max(self.inner.winfo_reqheight(), self._shown_height())
+        top, bottom = self.canvas.yview()
+        if bottom - top >= 0.999:
+            return
+        y = widget.winfo_rooty() - self.inner.winfo_rooty()
+        if abs(y - 10 - top * total) > 30:
+            self.canvas.yview_moveto(max(0.0, (y - 10) / total))
+            self._paint()
+
+
 class Panel:
     """The one window. Left: the current view. Right: the tool buttons (TOOLS)."""
 
     def __init__(self, app, game_hwnd):
         self.app, self.game_hwnd = app, game_hwnd
-        self.price = self.search = self.rates = self.history = self.regex = self.settings = None
+        self.price = self.search = self.rates = self.history = self.regex = self.settings = self.mods = None
         self.about = self.view = None
         self.entered = False
         self.away_since = None
@@ -634,24 +1056,185 @@ class Panel:
         self.had_focus = False
         self.anchor_right = False  # opened left of the cursor: keep the right edge when the size changes
         self.last_w = 0
-        win = self.win = tk.Toplevel(app.root, bg=BG)
+        # no Windows title bar: the X is in the tool column, the column moves the panel, the grip sizes it
+        win = self.win = tk.Toplevel(app.root, bg=TOOL_HOVER)  # the colour of the thin border
         win.title("Nekoro PoE2 Helper")
+        win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.attributes("-toolwindow", True)
-        win.resizable(False, False)
         win.protocol("WM_DELETE_WINDOW", lambda: app.close_panel("X button"))
-        win.bind("<Escape>", lambda e: app.close_panel("Esc"))
+        win.bind("<Escape>", lambda e: None if app.capturing_key else app.close_panel("Esc"))
         win.bind("<Return>", self._enter)
         win.bind("<FocusIn>", lambda e: setattr(self, "had_focus", True))
         win.bind("<ButtonRelease-1>", self._released, add="+")
         win.bind("<KeyPress-c>", self._copy_key)
         win.bind("<KeyPress-C>", self._copy_key)
-        side = tk.Frame(win, bg=PANEL, padx=5, pady=6)
+        # a frame a few pixels wide in the tool column's colour: every edge and corner can be dragged
+        edge = self.edge = tk.Frame(win, bg=PANEL)
+        edge.pack(fill="both", expand=True, padx=1, pady=1)
+        self.border = max(4, round(5 * app.scale))
+        shell = tk.Frame(edge, bg=BG, cursor="arrow")  # inside, never the frame's resize cursor
+        shell.pack(fill="both", expand=True, padx=self.border - 1, pady=self.border - 1)
+        for widget in (win, edge):  # bound on the window: the handlers ignore events from inside the panel
+            widget.bind("<Motion>", self._edge_hover, add="+")
+            widget.bind("<ButtonPress-1>", self._edge_press, add="+")
+            widget.bind("<B1-Motion>", self._edge_drag, add="+")
+            widget.bind("<ButtonRelease-1>", self._resize_end, add="+")
+        side = self.side = tk.Frame(shell, bg=PANEL, padx=5, pady=6, cursor="fleur")
         side.pack(side="right", fill="y")
-        self.content = tk.Frame(win, bg=BG)
-        self.content.pack(side="left", fill="both", expand=True)
+        width, height = self.size_from_config()
+        self.area = ScrollArea(shell, width, height)
+        self.area.outer.pack(side="left", fill="both", expand=True)
+        self.content = self.area.inner
+        win.bind("<MouseWheel>", self._wheel)
+        self.close_button = ToolButton(side, app, "", "Close (Esc)", lambda: app.close_panel("X button"),
+                                       hover="#b33a3a")
+        tk.Frame(side, bg=PANEL, height=6).pack()  # a gap between the X and the tools
         self.tools = {key: ToolButton(side, app, icon, tip, lambda k=key: self._tool(k)) for key, icon, tip in TOOLS}
+        size, gh = round(34 * app.scale), round(16 * app.scale)
+        grip = self.grip = tk.Canvas(side, width=size, height=gh, bg=PANEL, highlightthickness=0, bd=0,
+                                     cursor="size_nw_se")
+        grip.pack(side="bottom")
+        for i in range(3):  # three short diagonal lines in the corner
+            d = (i + 1) * 4 * app.scale
+            grip.create_line(size - 2 - d, gh - 2, size - 2, gh - 2 - d, fill=TOOL_OFF, width=1)
+        grip.bind("<ButtonPress-1>", lambda e: self._resize_start("se", e))
+        grip.bind("<B1-Motion>", self._resize_drag)
+        grip.bind("<ButtonRelease-1>", self._resize_end)
+        # anywhere without something to click (background, texts, stripes) the panel can be dragged to move it
+        win.bind("<ButtonPress-1>", self._move_press, add="+")
+        win.bind("<B1-Motion>", self._move_drag, add="+")
+        win.bind("<ButtonRelease-1>", lambda e: setattr(self, "dragging", None), add="+")
+        self.dragging = None  # moving: (dx, dy)
+        self.resizing = None  # sizing: (edges, x, y, window x, window y, width, height)
         self.spawn = app.root.winfo_pointerxy()
+
+    def size_from_config(self):
+        cfg, scale = self.app.config, self.app.scale
+        try:
+            w, h = float(cfg.get("panel_width") or PANEL_W), float(cfg.get("panel_height") or PANEL_H)
+        except (TypeError, ValueError):
+            w, h = PANEL_W, PANEL_H
+        left, top, right, bottom = virtual_screen()
+        w = min(max(w, MIN_W) * scale, right - left - 100)
+        h = min(max(h, MIN_H) * scale, bottom - top - 100)
+        return round(w), round(h)
+
+    @property
+    def text_width(self):
+        """Room for text in a view (the view area minus the views' side padding), in pixels."""
+        return self.area.width - round(26 * self.app.scale)
+
+    # moving and sizing (no Windows frame) ---------------------------------------
+    def _movable(self, widget):
+        """True for what can be grabbed to move the panel: frames, plain texts and the view's background, but not
+        the resize frame, buttons, fields, lists, checkboxes or texts that do something when clicked."""
+        if widget in (self.win, self.edge):
+            return False
+        try:
+            if widget.winfo_class() not in ("Frame", "Label", "Canvas"):
+                return False
+            own = widget.bind()  # the widget's own bindings: a click on it does something
+        except (AttributeError, tk.TclError):
+            return False
+        return not any("Button" in seq or "B1" in seq for seq in own)
+
+    def _move_press(self, event):
+        if self.resizing or not self._movable(event.widget):
+            self.dragging = None
+            return
+        self.dragging = (event.x_root - self.win.winfo_x(), event.y_root - self.win.winfo_y())
+
+    def _move_drag(self, event):
+        if self.dragging and not self.resizing:
+            self.win.geometry(f"+{event.x_root - self.dragging[0]}+{event.y_root - self.dragging[1]}")
+
+    EDGE_CURSORS = {"w": "size_we", "e": "size_we", "n": "size_ns", "s": "size_ns", "nw": "size_nw_se",
+                    "se": "size_nw_se", "ne": "size_ne_sw", "sw": "size_ne_sw"}
+
+    def _edges(self, event):
+        """Which edges the pointer is on ("n", "se", ...), or "" when it is not on the frame."""
+        if event.widget not in (self.win, self.edge):
+            return ""
+        win = self.win
+        x, y = event.x_root - win.winfo_rootx(), event.y_root - win.winfo_rooty()
+        w, h = win.winfo_width(), win.winfo_height()
+        corner = round(18 * self.app.scale)  # near a corner both edges move
+        vertical = "n" if y < corner else "s" if y > h - corner else ""
+        horizontal = "w" if x < corner else "e" if x > w - corner else ""
+        return vertical + horizontal
+
+    def _edge_hover(self, event):
+        edges = self._edges(event)
+        if edges and not self.resizing:
+            event.widget.configure(cursor=self.EDGE_CURSORS.get(edges, "arrow"))
+
+    def _edge_press(self, event):
+        edges = self._edges(event)
+        if edges:
+            self._resize_start(edges, event)
+
+    def _edge_drag(self, event):
+        if self.resizing:
+            self._resize_drag(event)
+
+    def _resize_start(self, edges, event):
+        win = self.win
+        self.resizing = (edges, event.x_root, event.y_root, win.winfo_x(), win.winfo_y(), self.area.width,
+                         self.area.height)
+
+    def _resize_drag(self, event):
+        if not self.resizing:
+            return
+        edges, x0, y0, wx, wy, w0, h0 = self.resizing
+        scale = self.app.scale
+        left, top, right, bottom = virtual_screen()
+        dx, dy = event.x_root - x0, event.y_root - y0
+        w, h, x, y = w0, h0, wx, wy
+        # the panel is never lower than its tool column, so the view area need not be either
+        min_w, min_h = round(MIN_W * scale), max(round(MIN_H * scale), self.side.winfo_reqheight())
+        if "e" in edges:
+            w = min(max(w0 + dx, min_w), right - wx - 60)
+        elif "w" in edges:
+            w = min(max(w0 - dx, min_w), w0 + wx - left)
+            x = wx + (w0 - w)  # the right edge stays
+        if "s" in edges:
+            h = min(max(h0 + dy, min_h), bottom - wy - 20)
+        elif "n" in edges:
+            h = min(max(h0 - dy, min_h), h0 + wy - top)
+            y = wy + (h0 - h)  # the bottom edge stays
+        if (w, h) != (self.area.width, self.area.height):
+            self.area.resize(w, h)
+            self.win.geometry(f"+{x}+{y}")
+            self.win.update_idletasks()
+            self.last_w = self.win.winfo_reqwidth()
+
+    def _resize_end(self, event=None):
+        if not self.resizing:
+            return
+        old_w = self.resizing[5]
+        self.resizing = None
+        scale = self.app.scale
+        self.app.set_config("panel_width", round(self.area.width / scale))
+        self.app.set_config("panel_height", round(self.area.height / scale))
+        log.info("Panel size: %d x %d", self.area.width, self.area.height)
+        if self.area.width != old_w:  # texts wrap at the width a view was built with: build them anew
+            self.app.root.after(10, lambda: self.app.rebuild_panel(self.current_key()))
+
+    def current_key(self):
+        for key in ("price", "search", "mods", "rates", "history", "regex", "settings", "about"):
+            if getattr(self, key) is self.view and self.view is not None:
+                return key
+        return "settings"
+
+    def _wheel(self, event):
+        """The mouse wheel scrolls the view, unless it is over a list or table that scrolls itself."""
+        widget = event.widget
+        try:
+            if widget.winfo_class() in ("Text", "Listbox") and widget.yview() != (0.0, 1.0):
+                return
+        except (AttributeError, tk.TclError):
+            pass
+        self.area.scroll(-3 if event.delta > 0 else 3)
 
     # keyboard: the game must get it back, or Ctrl+C on the next item lands here -------
     def _enter(self, event):
@@ -661,7 +1244,11 @@ class Panel:
 
     def _released(self, event):
         """A click on a button or checkbox: the keyboard goes back to the game. Typing fields keep it."""
-        if event.widget.winfo_class() in ("Entry", "Listbox", "Menubutton"):
+        try:
+            cls = event.widget.winfo_class()
+            if cls in ("Entry", "Listbox", "Menubutton") or (cls == "Text" and str(event.widget["state"]) == "normal"):
+                return
+        except (AttributeError, tk.TclError):
             return
         self.win.after(50, self.give_back_focus)
 
@@ -684,7 +1271,7 @@ class Panel:
         """Hands the keyboard back to the game. Not while the search view waits for typing (unless forced)."""
         if not self.game_hwnd or not self.win.winfo_exists():
             return
-        if self.view is self.search and not force:
+        if getattr(self.view, "keeps_keyboard", False) and not force:
             return
         try:
             me = int(self.win.wm_frame(), 16)
@@ -715,8 +1302,10 @@ class Panel:
             self.show_tool("settings")
         elif key == "about":
             self.show_tool("about")
-        elif key == "browser" and self.view is self.price:
-            self.price.open_browser()
+        elif key == "mods":
+            self.show_mods()
+        elif key == "browser" and hasattr(self.view, "open_browser"):
+            self.view.open_browser()
         elif key == "help" and self.view:
             self.view.toggle_help()
             self.relayout()
@@ -727,6 +1316,7 @@ class Panel:
                 self.view.frame.pack_forget()
             view.frame.pack(fill="both", expand=True)
             self.view = view
+            self.area.top()
         self.tools["price"].set_state(self.price is not None, view is self.price)
         self.tools["search"].set_state(True, view is self.search)
         self.tools["rates"].set_state(True, view is self.rates)
@@ -734,7 +1324,8 @@ class Panel:
         self.tools["regex"].set_state(True, view is self.regex)
         self.tools["settings"].set_state(True, view is self.settings)
         self.tools["about"].set_state(True, view is self.about)
-        self.tools["browser"].set_state(view is self.price, False)
+        self.tools["mods"].set_state(True, view is self.mods)
+        self.tools["browser"].set_state(hasattr(view, "open_browser"), False)
         self.tools["help"].set_state(True, False)
         if place:
             self.place_at_cursor()
@@ -765,6 +1356,13 @@ class Panel:
             else:
                 self.settings.refresh()
             self.show(self.settings, place)
+
+    def show_mods(self, preset=None):
+        if self.mods is None:
+            self.mods = MarketView(self)
+        self.show(self.mods)
+        if preset is not None:
+            self.mods.load(preset)
 
     def show_rates(self, place=False):
         if self.rates is None:
@@ -833,8 +1431,8 @@ class Panel:
         if not cfg["close_on_mouse_leave"]:
             return
         now = time.monotonic()
-        x, y = win.winfo_rootx(), win.winfo_rooty() - 32  # include the title bar
-        w, h = win.winfo_width(), win.winfo_height() + 32
+        x, y = win.winfo_rootx(), win.winfo_rooty()
+        w, h = win.winfo_width(), win.winfo_height()
         margin = cfg["leave_margin_px"]
         near = x - margin <= px <= x + w + margin and y - margin <= py <= y + h + margin
         if x <= px <= x + w and y <= py <= y + h:
@@ -851,7 +1449,7 @@ class Panel:
                 self.app.close_panel("mouse moved away")
 
     def close(self):
-        for tool in self.tools.values():
+        for tool in [*self.tools.values(), self.close_button]:
             tool._hide_tip()
         if self.win.winfo_exists():
             self.win.destroy()
@@ -864,6 +1462,7 @@ class SearchView:
     and every unique item from the trade site."""
 
     MAX_SHOWN = 14
+    keeps_keyboard = True  # typing goes here: clicks do not give the keyboard back to the game
 
     def __init__(self, panel):
         self.panel, self.app = panel, panel.app
@@ -881,10 +1480,9 @@ class SearchView:
         self.entry.bind("<KeyRelease>", self._on_key)
         self.entry.bind("<Down>", lambda e: self._move(1))
         self.entry.bind("<Up>", lambda e: self._move(-1))
-        self.list = tk.Listbox(body, height=self.MAX_SHOWN, bg=PANEL, fg=FG, font=FONT, relief="flat",
+        self.list = tk.Listbox(body, height=self.MAX_SHOWN, bg=BG, fg=FG, font=FONT, relief="flat",
                                selectbackground=ACCENT, selectforeground=BG, highlightthickness=0, activestyle="none")
-        self.list.pack(fill="x")
-        self.list.bind("<Double-Button-1>", lambda e: self._choose())
+        self.list.bind("<Double-Button-1>", lambda e: self._choose())  # shown only with something to pick
         self.status = tk.Label(body, text="Loading names…", bg=BG, fg=DIM, font=FONT_S, anchor="w")
         self.status.pack(fill="x", pady=(6, 0))
         self.app.load_names(self._loaded)
@@ -906,7 +1504,6 @@ class SearchView:
             self.status.config(text=f"Could not load names: {err}")
             return
         self.names = names
-        self.status.config(text=f"{len(names)} names. Enter or double click shows the price.")
         self._on_key()
 
     def _on_key(self, event=None):
@@ -921,10 +1518,27 @@ class SearchView:
             matches.sort(key=lambda e: (not e[0].lower().startswith(text), len(e[0])))
         self.shown = matches[:self.MAX_SHOWN]
         self.list.delete(0, "end")
-        for name, kind, base in self.shown:
-            self.list.insert("end", f"{name}   ({base}, unique)" if kind == "unique" and base else name)
+        for i, (name, kind, base) in enumerate(self.shown):
+            self.list.insert("end", f" {name}   ({base}, unique)" if kind == "unique" and base else f" {name}")
+            self.list.itemconfig(i, background=row_color(i))
         if self.shown:
             self.list.selection_set(0)
+            self.list.config(height=len(self.shown))
+            if not self.list.winfo_manager():
+                self.list.pack(fill="x", before=self.status)
+        elif self.list.winfo_manager():
+            self.list.pack_forget()
+        if not self.names:
+            return  # still "Loading names…" or the error
+        if not words:
+            text = ""  # the user, 2026-12-06: no hint rather than a vague one
+        elif self.shown:
+            more = len(matches) - len(self.shown)
+            text = ("Up/Down picks, Enter or double click shows the price."
+                    + (f" {more} more: type more of the name." if more > 0 else ""))
+        else:
+            text = "Nothing found. Here are currency and unique items; for other items copy them in game."
+        self.status.config(text=text)
 
     def _move(self, step):
         if not self.shown:
@@ -983,11 +1597,13 @@ class RatesView:
         self.result = tk.Label(conv, text="", bg=BG, fg=ACCENT, font=FONT_S, anchor="w")
         self.result.pack(side="left")
         s = self.app.scale
-        self.table = tk.Text(body, width=54, height=18, bg=BG, fg=FG, font=FONT_S, relief="flat", bd=0,
+        self.table = tk.Text(body, width=54, height=23, bg=BG, fg=FG, font=FONT_S, relief="flat", bd=0,
                              highlightthickness=0, cursor="arrow", wrap="none",
                              tabs=(round(270 * s), "right", round(345 * s), "right"))
         self.table.pack(fill="x")
         self.table.tag_config("head", foreground=DIM)
+        self.table.tag_config("band", background=STRIPE)
+        self.table.config(spacing1=2, spacing3=2)
         self.table.tag_config("rare", foreground=TOOL_OFF)
         self.table.tag_config("up", foreground="#9be29b")
         self.table.tag_config("down", foreground=LOW)
@@ -1056,15 +1672,16 @@ class RatesView:
         t = self.table
         t.config(state="normal")
         t.delete("1.0", "end")
-        t.insert("end", "Currency\tValue\t7 days\n", "head")
-        for name, value, change, volume in rows:
+        t.insert("end", " Currency\tValue\t7 days \n", "head")
+        for i, (name, value, change, volume) in enumerate(rows):
+            band = ("band",) if row_color(i) != BG else ()
             rare = ("rare",) if volume < 1 else ()
-            t.insert("end", f"{name}\t{self._value_text(value)}\t", rare)
+            t.insert("end", f" {name}\t{self._value_text(value)}\t", rare + band)
             if change is None:
-                t.insert("end", "\n")
+                t.insert("end", "\n", band)
             else:
                 color = "up" if change >= 5 else "down" if change <= -5 else "same"
-                t.insert("end", f"{change:+.0f}%\n", rare or (color,))
+                t.insert("end", f"{change:+.0f}% \n", (rare or (color,)) + band)
         t.config(state="disabled")
         if self.panel.view is self:
             self.panel.relayout()
@@ -1112,12 +1729,14 @@ class HistoryView:
             self.sort_buttons[key] = small_button(bar, text, lambda k=key: self._sort(k))
         small_button(bar, "Clear", self._clear, side="right")
         s = self.app.scale
-        self.table = tk.Text(body, width=62, height=18, bg=BG, fg=FG, font=FONT_S, relief="flat", bd=0,
+        self.table = tk.Text(body, width=58, height=24, bg=BG, fg=FG, font=FONT_S, relief="flat", bd=0,
                              highlightthickness=0, cursor="arrow", wrap="none",
                              tabs=(round(300 * s), "right", round(370 * s), "right"))
         self.table.pack(fill="x")
         self.table.tag_config("head", foreground=DIM)
         self.table.tag_config("dim", foreground=DIM)
+        self.table.tag_config("band", background=STRIPE)
+        self.table.config(spacing1=2, spacing3=2)
         for rarity, color in RARITY_COLORS.items():
             self.table.tag_config("r_" + rarity, foreground=color)
         self.table.config(state="disabled")
@@ -1150,7 +1769,7 @@ class HistoryView:
         if not entries:
             t.insert("end", "Nothing priced yet. Copy an item in game.", "dim")
         else:
-            t.insert("end", "Item\tPrice\tWhen\n", "head")
+            t.insert("end", " Item\tPrice\tWhen \n", "head")
         for i, entry in enumerate(entries):
             tag = f"row{i}"
             item = entry.item
@@ -1159,8 +1778,10 @@ class HistoryView:
                 name += f" · {item.base}"
             if len(name) > 44:
                 name = name[:43] + "…"
-            t.insert("end", name, ("r_" + item.rarity, tag))
-            t.insert("end", f"\t{entry.text}\t{ago(entry.when)}\n", ("dim", tag) if entry.value_ex is None else (tag,))
+            band = ("band",) if row_color(i) != BG else ()
+            t.insert("end", " " + name, ("r_" + item.rarity, tag) + band)
+            t.insert("end", f"\t{entry.text}\t{ago(entry.when)} \n",
+                     (("dim", tag) if entry.value_ex is None else (tag,)) + band)
             t.tag_bind(tag, "<Button-1>", lambda e, entry=entry: self._open(entry))
             t.tag_bind(tag, "<Enter>", lambda e: t.config(cursor="hand2"))
             t.tag_bind(tag, "<Leave>", lambda e: t.config(cursor="arrow"))
@@ -1206,18 +1827,20 @@ class RegexView:
                 tk.Label(col, text=group, bg=BG, fg=DIM, font=FONT_S, anchor="w").grid(
                     row=r, column=0, columnspan=2, sticky="w", pady=(6 if r else 0, 0))
                 r += 1
+                n = 0
                 for g, label, text in stash_regex.PRESETS:
                     if g != group:
                         continue
+                    color = stripe_row(col, r, 2, n)
+                    n += 1
                     var = tk.BooleanVar(value=label in chosen)
-                    tk.Checkbutton(col, text=label, variable=var, command=self._update, bg=BG, fg=FG,
-                                   activebackground=BG, activeforeground=FG, selectcolor=PANEL, font=FONT_S,
-                                   highlightthickness=0, bd=0, anchor="w").grid(row=r, column=0, sticky="w")
+                    tk.Checkbutton(col, text=label, variable=var, command=self._update, anchor="w",
+                                   **check_style(color)).grid(row=r, column=0, sticky="w", padx=(2, 0))
                     entry = tk.Entry(col, width=4, bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
                                      font=FONT_S, justify="right")
                     if chosen.get(label):
                         entry.insert(0, str(chosen[label]))
-                    entry.grid(row=r, column=1, sticky="e", padx=(6, 0), pady=1)
+                    entry.grid(row=r, column=1, sticky="e", padx=(6, 3), pady=2)
                     entry.bind("<KeyRelease>", lambda e: self._update())
                     self.rows.append((label, text, var, entry))
                     r += 1
@@ -1230,16 +1853,31 @@ class RegexView:
             tk.Radiobutton(mode, text=text, variable=self.need_all, value=value, command=self._update, bg=BG, fg=FG,
                            activebackground=BG, activeforeground=FG, selectcolor=PANEL, font=FONT_S,
                            highlightthickness=0, bd=0).pack(side="left", padx=(0, 12))
-        self.out = tk.StringVar()
-        tk.Label(body, textvariable=self.out, bg=PANEL, fg=ACCENT, font=("Consolas", 9), anchor="w", justify="left",
-                 wraplength=round(420 * self.app.scale), padx=6, pady=4).pack(fill="x")
+        self.out = tk.Text(body, height=3, wrap="char", bg=PANEL, fg=ACCENT, insertbackground=FG, relief="flat",
+                           font=("Consolas", 9), padx=6, pady=4, bd=0, highlightthickness=0)
+        self.out.pack(fill="x")
+        self.out.bind("<KeyRelease>", lambda e: self._show_length())
+        self.out.bind("<Return>", lambda e: "break")  # one line: Enter does not add a new line
         bar = tk.Frame(body, bg=BG)
         bar.pack(fill="x", pady=(6, 0))
         small_button(bar, "Copy", self._copy)
         small_button(bar, "Clear", self._clear)
         self.status = tk.Label(bar, text="", bg=BG, fg=DIM, font=FONT_S)
         self.status.pack(side="left", padx=(6, 0))
+
+        tk.Label(body, text="Saved regexes", bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(12, 2))
+        tk.Label(body, text="The box above can also be typed in (e.g. a regex from a website).", bg=BG, fg=DIM,
+                 font=FONT_S, anchor="w").pack(fill="x")
+        save = tk.Frame(body, bg=BG)
+        save.pack(fill="x", pady=(4, 4))
+        self.name = tk.Entry(save, width=28, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
+        self.name.pack(side="left", ipady=2)
+        self.name.bind("<Return>", lambda e: (self._save_preset(), "break")[1])
+        small_button(save, "Save as", self._save_preset).pack_configure(padx=(6, 0))
+        self.saved_box = tk.Frame(body, bg=BG)
+        self.saved_box.pack(fill="x")
         self._update(save=False)
+        self._render_saved()
 
     def toggle_help(self):
         toggle_help(self)
@@ -1258,10 +1896,16 @@ class RegexView:
                 out.append((label, text, minimum))
         return out
 
-    def _update(self, save=True):
-        chosen = self._chosen()
-        text = stash_regex.build([(t, m) for _, t, m in chosen], self.need_all.get())
-        self.out.set(text)
+    def _text(self):
+        return self.out.get("1.0", "end").strip()
+
+    def _set_text(self, text):
+        self.out.delete("1.0", "end")
+        self.out.insert("1.0", text)
+        self._show_length()
+
+    def _show_length(self):
+        text = self._text()
         if not text:
             self.status.config(text="Nothing picked yet.", fg=DIM)
         elif len(text) > stash_regex.MAX_LENGTH:
@@ -1269,6 +1913,11 @@ class RegexView:
                                     "pick fewer.", fg=WARN)
         else:
             self.status.config(text=f"{len(text)} / {stash_regex.MAX_LENGTH} characters", fg=DIM)
+
+    def _update(self, save=True):
+        chosen = self._chosen()
+        text = stash_regex.build([(t, m) for _, t, m in chosen], self.need_all.get())
+        self._set_text(text)
         if save:
             try:
                 with open(self.path, "w", encoding="utf-8") as f:
@@ -1276,21 +1925,890 @@ class RegexView:
             except OSError:
                 pass
 
-    def _copy(self):
-        text = self.out.get()
+    def _copy(self, text=None, name=None):
+        text = self._text() if text is None else text
         if not text:
             return
         root = self.app.root
         root.clipboard_clear()
         root.clipboard_append(text)
         log.info("Regex copied: %s", text)
-        self.status.config(text="Copied. In game: click the search box, Ctrl+V.", fg=ACCENT)
+        what = f"'{name}' copied" if name else "Copied"
+        self.status.config(text=f"{what}. In game: click the search box, Ctrl+V.", fg=ACCENT)
+
+    # saved regexes -------------------------------------------------------------------
+    def _save_preset(self):
+        name, text = self.name.get().strip(), self._text()
+        if not name or not text:
+            self.status.config(text="Type a name and pick mods (or type a regex) first.", fg=WARN)
+            return
+        chosen = {label: m for label, _, m in self._chosen()}
+        self.app.presets.put("regex", {"name": name, "text": text, "chosen": chosen, "all": self.need_all.get()})
+        log.info("Regex preset saved: %s", name)
+        self.status.config(text=f"Saved as '{name}'.", fg=ACCENT)
+        self._render_saved()
+
+    def _render_saved(self):
+        box = self.saved_box
+        for child in box.winfo_children():
+            child.destroy()
+        names = self.app.presets.names("regex")
+        if not names:
+            tk.Label(box, text="Nothing saved yet: pick mods, type a name, Save as.", bg=BG, fg=DIM,
+                     font=FONT_S, anchor="w").grid(row=0, column=0, sticky="w")
+            return
+        box.columnconfigure(0, weight=1)
+        for i, name in enumerate(names):
+            color = stripe_row(box, i, 3, i)
+            label = tk.Label(box, text=name, bg=color, fg=FG, font=FONT_S, anchor="w", padx=4, cursor="hand2")
+            label.grid(row=i, column=0, sticky="we", pady=1)
+            label.bind("<ButtonRelease-1>", lambda e, n=name: self._load_preset(n))
+            small_button(box, "Copy", lambda n=name: self._copy_preset(n), side=None).grid(row=i, column=1, padx=4,
+                                                                                          pady=2)
+            small_button(box, "×", lambda n=name: self._delete_preset(n), side=None).grid(row=i, column=2,
+                                                                                         padx=(0, 4), pady=2)
+        tk.Label(box, text="Click a name to load it into the boxes above.", bg=BG, fg=DIM, font=FONT_S,
+                 anchor="w").grid(row=len(names), column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.panel.relayout()
+
+    def _copy_preset(self, name):
+        preset = self.app.presets.get("regex", name)
+        if preset:
+            self._copy(preset.get("text", ""), name)
+
+    def _load_preset(self, name):
+        preset = self.app.presets.get("regex", name)
+        if not preset:
+            return
+        chosen = preset.get("chosen") or {}
+        for label, _, var, entry in self.rows:
+            var.set(label in chosen)
+            entry.delete(0, "end")
+            if chosen.get(label) is not None:
+                entry.insert(0, str(chosen[label]))
+        self.need_all.set(bool(preset.get("all")))
+        self._update()
+        self._set_text(preset.get("text", ""))  # it may have been typed by hand
+        self.name.delete(0, "end")
+        self.name.insert(0, name)
+        self.status.config(text=f"'{name}' loaded.", fg=ACCENT)
+
+    def _delete_preset(self, name):
+        self.app.presets.remove("regex", name)
+        log.info("Regex preset deleted: %s", name)
+        self.status.config(text=f"'{name}' deleted.", fg=DIM)
+        self._render_saved()
 
     def _clear(self):
         for _, _, var, entry in self.rows:
             var.set(False)
             entry.delete(0, "end")
         self._update()
+
+
+class MarketView:
+    """Trade search built like the Market in game and the trade site: Search Items, listing status, stat groups
+    (And / Not / If / Count / Weighted Sum / v2) and every filter group the trade site offers, with a Saved tab.
+    The form edits one query in the trade site's own shape (market.py), so trade links load into it and back.
+    Weighted sums open in the browser: the trade site refuses them to searches that are not logged in."""
+
+    MAX_PICK = 8
+    GROUP_ORDER = {"Pseudo": 0, "Explicit": 1, "Implicit": 2, "Fractured": 3, "Desecrated": 4}
+    STATUS = [("securable", "Instant Buyout"), ("available", "Instant Buyout and In Person"), ("any", "Any")]
+
+    def __init__(self, panel):
+        self.panel, self.app = panel, panel.app
+        self.query = blank_query()
+        self.filter_groups = []  # the trade site's filter groups (data/filters)
+        self.open_sections = {"type_filters"}
+        self.section_heads = {}  # group id -> header Label (shows how many filters are set)
+        self.item_names = []  # [(name or None, base, group label)] for Search Items
+        self.labels = {}  # option ids -> texts, for the saved list
+        self.picks = []  # what the pick list shows: ("item", entry) or ("stat", (text, group, id))
+        self.pick_for = None  # ("item",) or ("stat", group index)
+        self._stat_names = None
+        self.search_id = None
+        self.confirm = None  # saved search waiting for a second click on ×
+        self.confirm_save = None  # name of a saved search that Save would replace (a second Save replaces it)
+        self.opened_name = None  # the saved search opened from the Saved tab: Save replaces it without asking
+        self.tab = "search"
+        wrap = panel.text_width
+        body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
+        tk.Label(body, text="Market search", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text=f"Like the Market in game · {self.app.league}", bg=BG, fg=DIM, font=FONT_S,
+                 anchor="w").pack(fill="x")
+        self.help_anchor = tk.Frame(body, bg=BG)
+        self.help_anchor.pack(fill="x")
+        self.help = tk.Label(body, text=MODS_HELP, bg=PANEL, fg=FG, font=FONT_S, justify="left", padx=8, pady=6,
+                             wraplength=wrap - 16)
+        tabs = tk.Frame(body, bg=BG)
+        tabs.pack(fill="x", pady=(8, 0))
+        self.tab_labels = {}
+        for key, text in (("search", "Search"), ("saved", "Saved")):
+            label = tk.Label(tabs, text=text, font=FONT_S, padx=16, pady=4, cursor="hand2")
+            label.pack(side="left", padx=(0, 4))
+            label.bind("<ButtonRelease-1>", lambda e, k=key: self.show_tab(k))
+            self.tab_labels[key] = label
+        tk.Frame(body, bg=ACCENT, height=1).pack(fill="x")
+        self.search_tab = tk.Frame(body, bg=BG)
+        self.saved_tab = tk.Frame(body, bg=BG)
+        self._build_search(self.search_tab)
+        # one pick list for Search Items and every "+ Add Stat Filter" (made last: it must lie above the tabs)
+        self.pick_list = tk.Listbox(body, height=self.MAX_PICK, bg=PANEL, fg=FG, font=FONT_S, relief="flat",
+                                    selectbackground=ACCENT, selectforeground=BG, highlightthickness=0,
+                                    activestyle="none")
+        self.pick_list.bind("<ButtonRelease-1>", lambda e: self.frame.after(1, self._take_pick))
+        self.show_tab("search")
+        self._render_all()
+        if self.app.market_data is not None:  # loaded by an earlier view in this session
+            self._data_loaded(self.app.market_data, None)
+        else:
+            cache = self.app.cache_dir
+            self.app.run_bg(lambda: (load_filter_groups(cache), load_item_names(cache)), self._data_loaded)
+
+    # building blocks ---------------------------------------------------------------------------------------
+    def _row(self, parent, label, color=None):
+        color = color or BG  # BG is set by apply_theme() after this module loads
+        line = tk.Frame(parent, bg=color, padx=4, pady=3)
+        line.pack(fill="x")
+        tk.Label(line, text=label, bg=color, fg=FG, font=FONT_S, anchor="w", width=12).pack(side="left")
+        return line
+
+    def _entry(self, parent, width=None, **kw):
+        entry = tk.Entry(parent, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S, **kw)
+        if width:
+            entry.configure(width=width)
+        return entry
+
+    def _number(self, parent, value, setter, width=5):
+        """A small number field: what is typed goes into the query at once (empty = no limit)."""
+        entry = self._entry(parent, width, justify="right")
+        if value is not None:
+            entry.insert(0, f"{value:g}")
+
+        def changed(event=None):
+            text = entry.get().strip().replace(",", ".")
+            if not text:
+                entry.config(fg=FG)
+                setter(None)
+                return
+            try:
+                number = float(text)
+            except ValueError:
+                entry.config(fg=LOW)
+                return
+            entry.config(fg=FG)
+            setter(int(number) if number.is_integer() else number)
+
+        entry.bind("<KeyRelease>", changed)
+        entry.bind("<FocusOut>", changed)
+        return entry
+
+    def _menu(self, parent, options, current, on_pick, width=None):
+        """Drop-down list of (value, label); on_pick(value)."""
+        var = tk.StringVar()
+        button = tk.OptionMenu(parent, var, "")
+        style_menu(button)
+        if width:
+            button.configure(width=width)
+        menu = button["menu"]
+        menu.delete(0, "end")
+        for value, label in options:
+            menu.add_command(label=label, command=lambda v=value, l=label: (var.set(l), on_pick(v)))
+        var.set(next((label for value, label in options if value == current), options[0][1] if options else ""))
+        return button
+
+    @staticmethod
+    def _put(target, key, value):
+        if value is None or value == "":
+            target.pop(key, None)
+        else:
+            target[key] = value
+
+    def stat_name(self, stat_id):
+        if self._stat_names is None:
+            self._stat_names = {i: (text, group) for text, group, i in self.app.stat_list()}
+        text, group = self._stat_names.get(stat_id, (stat_id, ""))
+        return text if group in ("Explicit", "Pseudo", "") else f"{text} ({group.lower()})"
+
+    # tabs -----------------------------------------------------------------------------------------------------
+    def show_tab(self, key):
+        self.tab = key
+        self._hide_picks()
+        for name, label in self.tab_labels.items():
+            on = name == key
+            label.config(bg=ACCENT if on else PANEL, fg=BG if on else FG)
+        count = len(self.app.presets.names("mods"))
+        self.tab_labels["saved"].config(text=f"Saved ({count})" if count else "Saved")
+        (self.saved_tab if key == "search" else self.search_tab).pack_forget()
+        if key == "saved":
+            self._render_saved()
+            self.saved_tab.pack(fill="x", pady=(8, 0))
+        else:
+            self.search_tab.pack(fill="x", pady=(8, 0))
+        self.panel.area.top()
+        self.panel.relayout()
+
+    # the Search tab -----------------------------------------------------------------------------------------------
+    def _build_search(self, tab):
+        line = self._row(tab, "Search Items")
+        self.item_entry = self._entry(line)
+        self.item_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self._pick_keys(self.item_entry, ("item",))
+        small_button(line, "×", self._clear_item, side=None).pack(side="left", padx=(6, 0))
+        self.item_anchor = tk.Frame(tab, bg=BG)
+        self.item_anchor.pack(fill="x")
+        line = self._row(tab, "Listing")
+        self.status_box = tk.Frame(line, bg=BG)
+        self.status_box.pack(side="left")
+        line = self._row(tab, "Trade link")
+        self.link_entry = self._entry(line)
+        self.link_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self.link_entry.bind("<Return>", lambda e: (self._load_link(), "break")[1])
+        small_button(line, "Load", self._load_link, side=None).pack(side="left", padx=(6, 0))
+
+        tk.Label(tab, text="Stat Filters", bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(10, 2))
+        self.groups_box = tk.Frame(tab, bg=BG)
+        self.groups_box.pack(fill="x")
+        bar = tk.Frame(tab, bg=BG)
+        bar.pack(fill="x", pady=(2, 0))
+        self.add_group_btn = small_button(bar, "+ Add Stat Group", self._add_group_menu)
+        self.sections_box = tk.Frame(tab, bg=BG)
+        self.sections_box.pack(fill="x", pady=(8, 0))
+
+        bar = tk.Frame(tab, bg=BG)
+        bar.pack(fill="x", pady=(12, 0))
+        self.search_btn = tk.Button(bar, text="Search", command=self.search, bg=PANEL, fg=FG, relief="flat",
+                                    font=FONT_S, padx=12, pady=3, activebackground=ACCENT, activeforeground=BG)
+        self.search_btn.pack(side="left")
+        small_button(bar, "Open in browser", self.open_browser).pack_configure(padx=(6, 0))
+        small_button(bar, "Clear", self.clear).pack_configure(padx=(6, 0))
+        line = tk.Frame(tab, bg=BG)
+        line.pack(fill="x", pady=(6, 0))
+        tk.Label(line, text="Save as", bg=BG, fg=FG, font=FONT_S).pack(side="left")
+        self.save_name = self._entry(line)
+        self.save_name.pack(side="left", fill="x", expand=True, padx=(8, 0), ipady=2)
+        self.save_name.bind("<Return>", lambda e: (self._save(), "break")[1])
+        small_button(line, "Save", self._save, side=None).pack(side="left", padx=(6, 0))
+        self.summary = tk.Label(tab, text="", bg=BG, fg=ACCENT, font=FONT_BIG, anchor="w")
+        self.summary.pack(fill="x", pady=(8, 0))
+        self.detail = tk.Label(tab, text="", bg=BG, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                               wraplength=self.panel.text_width)
+        self.detail.pack(fill="x")
+        self.listing_box = tk.Frame(tab, bg=BG)
+        self.listing_box.pack(fill="x", pady=(4, 0))
+
+    def _data_loaded(self, found, err):
+        if err or not found or not self.frame.winfo_exists():
+            if err:
+                log.warning("Market filters could not load: %s", err)
+            return
+        self.filter_groups, self.item_names = found
+        self.app.market_data = found
+        for group in self.filter_groups:
+            for f in group.get("filters", []):
+                for o in (f.get("option") or {}).get("options", []):
+                    if o.get("id") is not None:
+                        key = ("status:" if group["id"] == "status_filters" else "") + str(o["id"])
+                        self.labels.setdefault(key, o.get("text", key))
+        self._render_status()
+        self._render_sections()
+        if self.tab == "saved":
+            self._render_saved()
+        self.panel.relayout()
+        if self.listing_box.winfo_children():  # results shown meanwhile: the sections pushed them down
+            self.panel.area.see(self.summary)
+
+    def _render_all(self):
+        q = self.query
+        self.item_entry.delete(0, "end")
+        name, base = q.get("name"), q.get("type")
+        self.item_entry.insert(0, f"{name} ({base})" if name and base else name or base or q.get("term") or "")
+        self._render_status()
+        self._render_groups()
+        self._render_sections()
+        self.panel.relayout()
+
+    def _render_status(self):
+        for child in self.status_box.winfo_children():
+            child.destroy()
+        options = self.STATUS
+        for group in self.filter_groups:
+            if group["id"] == "status_filters":
+                for f in group.get("filters", []):
+                    found = [(o.get("id"), o.get("text", "?")) for o in (f.get("option") or {}).get("options", [])]
+                    options = found or options
+        self._menu(self.status_box, options, self.query["status"]["option"],
+                   lambda v: self.query["status"].update(option=v)).pack(side="left")
+
+    # Search Items ---------------------------------------------------------------------------------------------
+    def _clear_item(self):
+        for key in ("name", "type", "term"):
+            self.query.pop(key, None)
+        self.item_entry.delete(0, "end")
+        self._hide_picks()
+
+    def _item_matches(self, words):
+        found = []
+        for name, base, group in self.item_names:
+            text = f"{name} {base}".lower() if name else base.lower()
+            if all(w in text for w in words):
+                found.append((name, base, group))
+        text = " ".join(words)
+        found.sort(key=lambda e: (not (e[0] or e[1]).lower().startswith(text), e[0] is None, len(e[0] or e[1])))
+        return found
+
+    # pick list (Search Items and + Add Stat Filter) ---------------------------------------------------------------
+    def _pick_keys(self, entry, target):
+        entry.bind("<KeyRelease>", lambda e: self._on_pick_key(e, entry, target))
+        entry.bind("<Return>", lambda e: (self._take_pick() if self.picks else self.search(), "break")[1])
+        entry.bind("<Down>", lambda e: self._move_pick(1))
+        entry.bind("<Up>", lambda e: self._move_pick(-1))
+        entry.bind("<Escape>", lambda e: (self._hide_picks(), "break")[1] if self.picks else None)
+
+    def _on_pick_key(self, event, entry, target):
+        if event.keysym in ("Up", "Down", "Return", "Escape"):
+            return
+        words = entry.get().lower().split()
+        self.pick_for, self.pick_entry = target, entry
+        lst = self.pick_list
+        lst.delete(0, "end")
+        self.picks = []
+        if words and target[0] == "item":
+            for e in self._item_matches(words)[:60]:
+                self.picks.append(("item", e))
+                name, base, group = e
+                lst.insert("end", f" {name} ({base})   unique" if name else f" {base}   {group.lower()}")
+        elif words:
+            text = " ".join(words)
+            matches = [c for c in self.app.stat_list() if all(w in c[0].lower() for w in words)]
+            matches.sort(key=lambda c: (self.GROUP_ORDER.get(c[1], 9), text not in c[0].lower(), len(c[0])))
+            for c in matches[:60]:
+                self.picks.append(("stat", c))
+                lst.insert("end", f" {c[0]}   ({c[1]})")
+        for i in range(len(self.picks)):
+            lst.itemconfig(i, background=PANEL if i % 2 else STRIPE)
+        if not self.picks:
+            self._hide_picks()
+            self.panel.relayout()
+            return
+        anchor = self.item_anchor if target[0] == "item" else self.stat_anchors.get(target[1])
+        if anchor is None or not anchor.winfo_exists():
+            return
+        lst.config(height=min(len(self.picks), self.MAX_PICK))
+        lst.selection_set(0)
+        lst.see(0)
+        if lst.winfo_manager() != "pack" or lst.pack_info().get("in") != anchor:
+            lst.pack_forget()
+            lst.pack(in_=anchor, fill="x", pady=(2, 4))
+            lst.lift()
+        self.panel.relayout()
+
+    def _hide_picks(self):
+        self.picks = []
+        if self.pick_list.winfo_manager():
+            self.pick_list.pack_forget()
+        for anchor in [self.item_anchor, *getattr(self, "stat_anchors", {}).values()]:
+            if anchor.winfo_exists():
+                anchor.configure(height=1)
+
+    def _move_pick(self, step):
+        if not self.picks:
+            return "break"
+        current = self.pick_list.curselection()
+        i = max(0, min(len(self.picks) - 1, (current[0] if current else -1) + step))
+        self.pick_list.selection_clear(0, "end")
+        self.pick_list.selection_set(i)
+        self.pick_list.see(i)
+        return "break"
+
+    def _take_pick(self):
+        current = self.pick_list.curselection()
+        if not self.picks or not current:
+            return
+        kind, value = self.picks[current[0]]
+        target = self.pick_for
+        self._hide_picks()
+        if kind == "item":
+            name, base, _ = value
+            self.query.pop("term", None)
+            self._put(self.query, "name", name)
+            self.query["type"] = base
+            self.item_entry.delete(0, "end")
+            self.item_entry.insert(0, f"{name} ({base})" if name else base)
+            self.panel.relayout()
+            return
+        text, group, stat_id = value
+        groups = self.query["stats"]
+        gi = target[1] if target and target[0] == "stat" and target[1] < len(groups) else 0
+        if not any(f["id"] == stat_id for f in groups[gi]["filters"]):
+            groups[gi]["filters"].append({"id": stat_id,
+                                          "value": {"weight": 1} if groups[gi]["type"] in WEIGHTED else {}})
+        self._render_groups()
+        entry = self.stat_entries.get(gi)
+        if entry is not None:
+            entry.focus_set()
+
+    # stat groups ---------------------------------------------------------------------------------------------
+    def _render_groups(self):
+        box = self.groups_box
+        for child in box.winfo_children():
+            child.destroy()
+        self.stat_anchors, self.stat_entries = {}, {}
+        wrap = self.panel.text_width
+        for gi, group in enumerate(self.query["stats"]):
+            self._render_group(box, gi, group, wrap)
+        self.panel.relayout()
+
+    def _render_group(self, box, gi, group, wrap):
+        kind = group["type"]
+        frame = tk.Frame(box, bg=BG, highlightthickness=1, highlightbackground=TOOL_HOVER, padx=6, pady=4)
+        frame.pack(fill="x", pady=(0, 6))
+        head = tk.Frame(frame, bg=BG)
+        head.pack(fill="x")
+        on = tk.BooleanVar(value=not group.get("disabled"))
+
+        def toggle():
+            self._put(group, "disabled", None if on.get() else True)
+
+        tk.Checkbutton(head, variable=on, command=toggle, **check_style(BG)).pack(side="left")
+        self._menu(head, GROUP_TYPES, kind, lambda v: self._group_type(gi, v), width=14).pack(side="left",
+                                                                                             padx=(2, 0))
+        if kind in GROUP_VALUE:
+            value = group.setdefault("value", {})
+            for key in ("min", "max"):
+                tk.Label(head, text=key.capitalize(), bg=BG, fg=DIM, font=FONT_S).pack(side="left", padx=(8, 2))
+                self._number(head, value.get(key), lambda v, k=key: self._put(value, k, v)).pack(side="left")
+        remove = small_button(head, "×", lambda: self._remove_group(gi), side=None)
+        remove.pack(side="right")
+        tk.Label(frame, text=GROUP_HELP[kind], bg=BG, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=wrap - 30).pack(fill="x", pady=(2, 2))
+        weighted = kind in WEIGHTED
+        rows = tk.Frame(frame, bg=BG)
+        rows.pack(fill="x")
+        rows.columnconfigure(1, weight=1)
+        if group["filters"]:
+            heads = ["", "Stat", "min", "max"] + (["weight"] if weighted else [])
+            for c, text in enumerate(heads):
+                tk.Label(rows, text=text, bg=BG, fg=DIM, font=FONT_S).grid(row=0, column=c, sticky="w" if c < 2 else "e",
+                                                                         padx=(0, 4))
+        text_wrap = wrap - round((215 if weighted else 170) * self.app.scale)
+        for fi, f in enumerate(group["filters"]):
+            r = fi + 1
+            color = stripe_row(rows, r, 6, fi)
+            var = tk.BooleanVar(value=not f.get("disabled"))
+            tk.Checkbutton(rows, variable=var, **check_style(color),
+                           command=lambda f=f, var=var: self._put(f, "disabled", None if var.get() else True)).grid(
+                row=r, column=0, sticky="w")
+            tk.Label(rows, text=self.stat_name(f["id"]), bg=color, fg=FG, font=FONT_S, anchor="w", justify="left",
+                     wraplength=text_wrap).grid(row=r, column=1, sticky="w", pady=2)
+            value = f.setdefault("value", {})
+            keys = ("min", "max", "weight") if weighted else ("min", "max")
+            for c, key in enumerate(keys):
+                self._number(rows, value.get(key), lambda v, value=value, k=key: self._put(value, k, v),
+                             width=5).grid(row=r, column=2 + c, padx=(0, 4))
+            small_button(rows, "×", lambda gi=gi, fi=fi: self._remove_stat(gi, fi), side=None).grid(
+                row=r, column=5, padx=(0, 2))
+        add = tk.Frame(frame, bg=BG)
+        add.pack(fill="x", pady=(4, 0))
+        tk.Label(add, text="+ Add Stat Filter", bg=BG, fg=ACCENT, font=FONT_S).pack(side="left")
+        entry = self._entry(add)
+        entry.pack(side="left", fill="x", expand=True, padx=(8, 0), ipady=2)
+        self._pick_keys(entry, ("stat", gi))
+        self.stat_entries[gi] = entry
+        anchor = tk.Frame(frame, bg=BG)
+        anchor.pack(fill="x")
+        self.stat_anchors[gi] = anchor
+
+    def _group_type(self, gi, kind):
+        group = self.query["stats"][gi]
+        group["type"] = kind
+        if kind not in GROUP_VALUE:
+            group.pop("value", None)
+        for f in group["filters"]:
+            if kind in WEIGHTED:
+                f.setdefault("value", {}).setdefault("weight", 1)
+            else:
+                f.get("value", {}).pop("weight", None)
+        self.frame.after(1, self._render_groups)  # not inside the menu's own callback
+
+    def _remove_group(self, gi):
+        groups = self.query["stats"]
+        if len(groups) > 1:
+            del groups[gi]
+        else:
+            groups[0] = {"type": "and", "filters": []}
+        self._hide_picks()
+        self._render_groups()
+
+    def _remove_stat(self, gi, fi):
+        filters = self.query["stats"][gi]["filters"]
+        if 0 <= fi < len(filters):
+            del filters[fi]
+        self._render_groups()
+
+    def _add_group_menu(self):
+        menu = tk.Menu(self.frame, tearoff=False, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground=BG,
+                       font=FONT_S)
+        for kind, label in GROUP_TYPES:
+            menu.add_command(label=label, command=lambda k=kind: self._add_group(k))
+        button = self.add_group_btn
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def _add_group(self, kind):
+        self.query["stats"].append({"type": kind, "filters": []})
+        self._render_groups()
+        entry = self.stat_entries.get(len(self.query["stats"]) - 1)
+        if entry is not None:
+            entry.focus_set()
+
+    # filter groups (Type Filters, Equipment Filters, ...) -------------------------------------------------------------
+    def _filter_value(self, gid, fid):
+        return self.query["filters"].get(gid, {}).get("filters", {}).get(fid, {})
+
+    def _set_filter(self, gid, fid, key, value):
+        groups = self.query["filters"]
+        values = groups.setdefault(gid, {"filters": {}})["filters"].setdefault(fid, {})
+        self._put(values, key, value)
+        if not values:
+            del groups[gid]["filters"][fid]
+        if not groups[gid]["filters"]:
+            del groups[gid]
+        self._head_text(gid)
+
+    def _head_text(self, gid):
+        head = self.section_heads.get(gid)
+        if head is None or not head.winfo_exists():
+            return
+        title = next((g.get("title") or gid for g in self.filter_groups if g["id"] == gid), gid)
+        count = len(self.query["filters"].get(gid, {}).get("filters", {}))
+        head.config(text=f"{'▾' if gid in self.open_sections else '▸'}  {title}" + (f"  ({count})" if count else ""))
+
+    def _render_sections(self):
+        box = self.sections_box
+        for child in box.winfo_children():
+            child.destroy()
+        self.section_heads = {}
+        if not self.filter_groups:
+            tk.Label(box, text="Loading the trade site's filters…", bg=BG, fg=DIM, font=FONT_S, anchor="w").pack(
+                fill="x")
+            return
+        for group in self.filter_groups:
+            gid = group["id"]
+            if gid == "status_filters":
+                continue
+            head = tk.Label(box, text="", bg=PANEL, fg=ACCENT, font=FONT_S, anchor="w", padx=6, pady=3,
+                            cursor="hand2")
+            head.pack(fill="x", pady=(4, 0))
+            head.bind("<ButtonRelease-1>", lambda e, g=gid: self._toggle_section(g))
+            self.section_heads[gid] = head
+            self._head_text(gid)
+            if gid not in self.open_sections:
+                continue
+            content = tk.Frame(box, bg=BG)
+            content.pack(fill="x")
+            for i, f in enumerate(group.get("filters", [])):
+                self._render_filter(content, gid, f, row_color(i))
+
+    def _render_filter(self, parent, gid, f, color):
+        fid = f.get("id")
+        if not fid:
+            return
+        value = self._filter_value(gid, fid)
+        line = tk.Frame(parent, bg=color, padx=4, pady=2)
+        line.pack(fill="x")
+        tk.Label(line, text=f.get("text") or fid, bg=color, fg=FG, font=FONT_S, anchor="w").pack(side="left")
+        options = (f.get("option") or {}).get("options")
+        if options:
+            items = [(o.get("id"), o.get("text", "?")) for o in options]
+            self._menu(line, items, value.get("option"),
+                       lambda v: self._set_filter(gid, fid, "option", v)).pack(side="right")
+        if f.get("minMax"):
+            for key in ("max", "min"):  # packed from the right
+                self._number(line, value.get(key), lambda v, k=key: self._set_filter(gid, fid, k, v)).pack(
+                    side="right", padx=(4, 0))
+                tk.Label(line, text=key, bg=color, fg=DIM, font=FONT_S).pack(side="right", padx=(6, 0))
+        if f.get("input") is not None:
+            entry = self._entry(line, 22)
+            entry.insert(0, value.get("input", ""))
+            entry.pack(side="right")
+
+            def typed(event=None, entry=entry):
+                self._set_filter(gid, fid, "input", entry.get().strip())
+
+            entry.bind("<KeyRelease>", typed)
+            entry.bind("<FocusOut>", typed)
+
+    def _toggle_section(self, gid):
+        self.open_sections ^= {gid}
+        self._render_sections()
+        self.panel.relayout()
+
+    # loading and saving --------------------------------------------------------------------------------------------
+    def load(self, preset):
+        """Puts a saved search (or a price check's item) into the Search tab."""
+        self.query = preset_query(preset)
+        self.opened_name = self.confirm_save = None
+        self.save_name.delete(0, "end")
+        self.save_name.insert(0, preset.get("name", ""))
+        self.open_sections |= set(self.query["filters"])  # show the filters that are set
+        self.search_id = None
+        self._message("")
+        if self.tab != "search":
+            self.show_tab("search")
+        self._render_all()
+
+    def read(self):
+        return {"name": self.save_name.get().strip(), "query": copy.deepcopy(self.query)}
+
+    def clear(self):
+        self.load({"name": "", "query": blank_query()})
+
+    def _load_link(self):
+        try:
+            league, query = read_link(self.link_entry.get())
+        except LinkError as err:
+            self._message(str(err))
+            return
+        self.load({"name": self.save_name.get().strip(), "query": query})
+        self.link_entry.delete(0, "end")
+        note = "Search loaded from the link."
+        if league and self.app.league and league != self.app.league:
+            note += f" It was made in {league}; searches here use {self.app.league}."
+        log.info("Trade link loaded (%s)", league or "no league")
+        self._message(note, ACCENT)
+
+    def _save(self):
+        preset = self.read()
+        if not preset["name"]:
+            self._message("Type a name next to 'Save as' first.")
+            self.save_name.focus_set()
+            return
+        if is_empty(preset["query"]):
+            self._message("Choose an item, a stat or a filter first.")
+            return
+        old = self.app.presets.get("mods", preset["name"]) or {}
+        preset["query"] = clean(preset["query"])
+        if (old and old.get("query") != preset["query"] and preset["name"] != self.opened_name
+                and self.confirm_save != preset["name"]):
+            self.confirm_save = preset["name"]
+            self._message(f"A saved search is named '{preset['name']}': press Save again to replace it, or type "
+                          "another name.")
+            return
+        self.confirm_save = None
+        self.opened_name = preset["name"]
+        if old.get("watch") and not needs_login(preset["query"]):
+            preset["watch"] = True
+        self.app.presets.put("mods", preset)
+        log.info("Market search saved: %s (%s)", preset["name"], describe(preset["query"], self.labels))
+        self.show_tab("search")
+        self._message(f"Saved as '{preset['name']}' (Saved tab).", ACCENT)
+
+    # the Saved tab ---------------------------------------------------------------------------------------------------
+    def _render_saved(self):
+        tab = self.saved_tab
+        for child in tab.winfo_children():
+            child.destroy()
+        names = self.app.presets.names("mods")
+        cfg = self.app.config
+        tk.Label(tab, text=f"Watch: a note pops up when a new listing appears (at most {WATCH_MAX} searches; set a "
+                           "max price in Trade Filters to hear only about cheap ones).", bg=BG, fg=DIM, font=FONT_S,
+                 anchor="w", justify="left", wraplength=self.panel.text_width).pack(fill="x")
+        line = tk.Frame(tab, bg=BG)
+        line.pack(fill="x", pady=(2, 6))
+        tk.Label(line, text="Check every", bg=BG, fg=DIM, font=FONT_S).pack(side="left")
+        minutes = self._entry(line, 4, justify="right")
+        minutes.insert(0, f"{cfg.get('watch_minutes', DEFAULT_MINUTES):g}")
+        minutes.pack(side="left", padx=(4, 4))
+
+        def typed(event=None):
+            try:
+                value = float(minutes.get().replace(",", "."))
+            except ValueError:
+                minutes.config(fg=LOW)
+                return
+            if value < MIN_MINUTES:
+                minutes.config(fg=LOW)
+                return
+            minutes.config(fg=FG)
+            if cfg.get("watch_minutes") != value:
+                self.app.set_config("watch_minutes", int(value) if value.is_integer() else value)
+
+        minutes.bind("<KeyRelease>", typed)
+        minutes.bind("<FocusOut>", typed)
+        tk.Label(line, text="min", bg=BG, fg=DIM, font=FONT_S).pack(side="left")
+        sound = tk.BooleanVar(value=bool(cfg.get("watch_sound", True)))
+        tk.Checkbutton(line, text="Sound", variable=sound, **check_style(BG),
+                       command=lambda: self.app.set_config("watch_sound", sound.get())).pack(side="left",
+                                                                                           padx=(8, 0))
+        if not names:
+            tk.Label(tab, text="Nothing saved yet. Build a search in the Search tab, type a name next to 'Save as' "
+                               "and press Save.", bg=BG, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                     wraplength=self.panel.text_width).pack(fill="x")
+            return
+        for i, name in enumerate(names):
+            preset = self.app.presets.get("mods", name)
+            query = preset_query(preset)
+            color = row_color(i)
+            row = tk.Frame(tab, bg=color, padx=6, pady=4)
+            row.pack(fill="x")
+            tk.Label(row, text=name, bg=color, fg=FG, font=FONT_B, anchor="w").pack(fill="x")
+            tk.Label(row, text=describe(query, self.labels), bg=color, fg=DIM, font=FONT_S, anchor="w",
+                     justify="left", wraplength=self.panel.text_width - 20).pack(fill="x")
+            bar = tk.Frame(row, bg=color)
+            bar.pack(fill="x", pady=(3, 0))
+            small_button(bar, "Open", lambda n=name: self._open_saved(n))
+            small_button(bar, "Search", lambda n=name: self._open_saved(n, search=True))
+            small_button(bar, "Browser", lambda n=name: self._browser_saved(n))
+            watch = tk.BooleanVar(value=bool(preset.get("watch")))
+            if needs_login(query):
+                tk.Label(bar, text="no watch: weighted sum", bg=color, fg=DIM, font=FONT_S).pack(side="left",
+                                                                                              padx=(4, 0))
+            else:
+                tk.Checkbutton(bar, text="Watch", variable=watch, **check_style(color),
+                               command=lambda n=name, v=watch: self._watch(n, v)).pack(side="left", padx=(4, 0))
+            sure = self.confirm == name
+            delete = small_button(bar, "Delete?" if sure else "×", lambda n=name: self._delete_saved(n), side="right")
+            if sure:
+                delete.config(bg=LOW, fg=BG)
+        self.panel.relayout()
+
+    def _watch(self, name, var):
+        preset = self.app.presets.get("mods", name)
+        if preset is None:
+            return
+        if var.get() and len(self.app.watched()) >= WATCH_MAX:
+            var.set(False)
+            self.app.toast(f"At most {WATCH_MAX} searches can be watched:\nuntick another one first.", 3000)
+            return
+        if var.get():
+            preset["watch"] = True
+        else:
+            preset.pop("watch", None)
+            self.app.watcher.forget(name)
+        self.app.presets.put("mods", preset)
+        log.info("Watch %s: %s", "on" if var.get() else "off", name)
+
+    def show_new(self, result):
+        """The new listings a watched search found (after a click on its note)."""
+        self._show(result, None)
+        self.summary.config(text=f"{result.total} new listing{'s' if result.total != 1 else ''}")
+        self.detail.config(text="Found by the watch, cheapest first · Search shows every listing now")
+
+    def _open_saved(self, name, search=False):
+        preset = self.app.presets.get("mods", name)
+        if preset is None:
+            return
+        self.confirm = None
+        self.load(preset)
+        self.opened_name = name
+        if search:
+            self.search()
+
+    def _browser_saved(self, name):
+        preset = self.app.presets.get("mods", name)
+        if preset is not None:
+            self._browser(preset_query(preset))
+
+    def _delete_saved(self, name):
+        if self.confirm != name:  # the first click asks, the second deletes
+            self.confirm = name
+            self._render_saved()
+            return
+        self.confirm = None
+        self.app.presets.remove("mods", name)
+        self.app.watcher.forget(name)
+        log.info("Market search deleted: %s", name)
+        self.show_tab("saved")
+
+    # searching -------------------------------------------------------------------------------------------------------
+    def toggle_help(self):
+        toggle_help(self)
+
+    def on_enter(self):
+        if self.tab == "search":
+            self.search()
+
+    def _message(self, text, color=WARN):
+        self.summary.config(text="")
+        self.detail.config(text=text, fg=color)
+        for child in self.listing_box.winfo_children():
+            child.destroy()
+        self.panel.relayout()
+
+    def open_browser(self):
+        self._browser(self.query)
+
+    def _browser(self, query):
+        log.info("Market search opened in browser: %s", describe(query, self.labels))
+        LIMITER.note("search")  # the browser searches on this IP: the same limit
+        webbrowser.open(link(self.app.league, query))
+
+    def search(self):
+        if str(self.search_btn["state"]) == "disabled":
+            return
+        self._hide_picks()
+        query = self.query
+        if is_empty(query):
+            self._message("Choose an item, a stat or a filter first: an empty search lists everything.")
+            return
+        if needs_login(query):
+            self.open_browser()
+            self.summary.config(text="Opened in your browser", fg=ACCENT)
+            self.detail.config(text="The trade site runs weighted sums only for logged-in searches, so this one "
+                                    "opens on the trade site page (best sum first).", fg=DIM)
+            self.panel.relayout()
+            return
+        payload = request(query)
+        app = self.app
+        key = json.dumps(payload, sort_keys=True)
+        cached = app.recent.get(key)
+        if cached and time.monotonic() - cached[0] < SAME_SEARCH_S:
+            log.info("Market search reused from %.0f s ago", time.monotonic() - cached[0])
+            self._show(cached[1], None)
+            return
+        log.info("Market search: %s", json.dumps(payload, separators=(",", ":")))
+        self.summary.config(text="Searching…", fg=ACCENT)
+        self.detail.config(text="", fg=DIM)
+        self.search_btn.config(state="disabled")
+
+        def done(result, err):
+            if result:
+                app.recent[key] = (time.monotonic(), result)
+                log.info("Market search result: %d listings", result.total)
+            self._show(result, err)
+
+        app.run_bg(lambda: search(app.league, payload, app.prices, app.config["listings"]), done)
+
+    def _show(self, result, err):
+        if not self.frame.winfo_exists():
+            return
+        self.search_btn.config(state="normal")
+        for child in self.listing_box.winfo_children():
+            child.destroy()
+        self.detail.config(fg=DIM)
+        if isinstance(err, RateLimitError):
+            minutes, seconds = divmod(err.wait, 60)
+            left = f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+            self.summary.config(text="Searches paused")
+            self.detail.config(text=f"Many searches in a short time: wait {left}, then press Search again."
+                               if err.own else f"The trade site limit was reached: wait {left}.")
+        elif err:
+            self.summary.config(text="Error")
+            self.detail.config(text=str(err))
+        elif not result.listings:
+            self.search_id = result.search_id
+            self.summary.config(text="No listings found")
+            self.detail.config(text="Lower some min values, untick a stat, or use Count instead of And.")
+        else:
+            self.search_id = result.search_id
+            fmt = self.app.prices.format_exalted
+            known = [l.exalted for l in result.listings if l.exalted is not None]
+            self.summary.config(text=f"from {fmt(min(known))}" if known else "Listings found")
+            self.detail.config(text=f"{result.total} listings, cheapest first · Open in browser shows them all")
+            fill_listings(self.listing_box, result.listings, with_item=True)
+        self.panel.relayout()
+        self.panel.area.see(self.summary)
 
 
 def toggle_help(view):
@@ -1319,7 +2837,7 @@ class AboutView:
 
     def __init__(self, panel):
         self.panel, self.app = panel, panel.app
-        wrap = round(400 * self.app.scale)
+        wrap = panel.text_width - round(20 * self.app.scale)
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
         tk.Label(body, text="Nekoro PoE2 Helper", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
         tk.Label(body, text=f"Version {__version__} · free, no ads", bg=BG, fg=DIM, font=FONT_S,
@@ -1336,13 +2854,15 @@ class AboutView:
             ("Support", "If the program helps you, you can support me.\nGood to know: the program's code was "
                         "written with the help of AI (Claude).", "Support the author", DONATE_URL),
         ]
-        for title, text, button, url in sections:
-            if not url:
-                continue
-            tk.Label(body, text=title, bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(10, 2))
-            tk.Label(body, text=text, bg=BG, fg=FG, font=FONT_S, anchor="w", justify="left",
+        sections = [s for s in sections if s[3]]
+        for i, (title, text, button, url) in enumerate(sections):
+            color = row_color(i)
+            box = tk.Frame(body, bg=color, padx=8, pady=6)
+            box.pack(fill="x", pady=(10 if i == 0 else 0, 0))
+            tk.Label(box, text=title, bg=color, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(0, 2))
+            tk.Label(box, text=text, bg=color, fg=FG, font=FONT_S, anchor="w", justify="left",
                      wraplength=wrap).pack(fill="x")
-            bar = tk.Frame(body, bg=BG)
+            bar = tk.Frame(box, bg=color)
             bar.pack(fill="x", pady=(4, 0))
             small_button(bar, button, lambda t=title, u=url: self._open(t, u))
 
@@ -1362,6 +2882,7 @@ class SettingsView:
 
     def __init__(self, panel):
         self.panel, self.app = panel, panel.app
+        self.rows_in_section = 0
         cfg = self.app.config
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
         tk.Label(body, text="Settings", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
@@ -1370,47 +2891,112 @@ class SettingsView:
         self.help_anchor.pack(fill="x")
         self.help = tk.Label(body, text=SETTINGS_HELP, bg=PANEL, fg=FG, font=FONT_S, justify="left", padx=8, pady=6)
 
+        self._section(body, "Keys")
+        line = self._line(body)
+        tk.Label(line, text="Price check after the game's copy key", bg=line.color, fg=FG, font=FONT_S,
+                 anchor="w").grid(row=0, column=0, sticky="w")
+        price_keys = tk.StringVar()
+        menu = tk.OptionMenu(line, price_keys, "")
+        style_menu(menu)
+        menu.grid(row=0, column=1, sticky="w", pady=1)
+        self._fill(menu, price_keys, [(label, value) for value, label in PRICE_KEYS],
+                   cfg.get("price_check_keys", "both"), lambda v: self.app.set_config("price_check_keys", v))
+        tk.Label(line, text="These are the game's own keys: the game copies the item, the program reads the copy (it never "
+                      "presses keys in the game). Ctrl+Alt+C also copies the mod tiers. With an 'Only' choice, items "
+                      "copied with the other key get no price check.",
+                 bg=line.color, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=panel.text_width - round(12 * self.app.scale)).grid(row=1, column=0, columnspan=2,
+                                                                               sticky="w")
+        self._check(body, "Ctrl+C where there is no item opens the search", "empty_copy_opens")
+        line = self._line(body)
+        tk.Label(line, text="Own key to open and close the panel", bg=line.color, fg=FG, font=FONT_S,
+                 anchor="w").grid(row=0, column=0, sticky="w")
+        box = tk.Frame(line, bg=line.color)
+        box.grid(row=0, column=1, sticky="w", pady=1)
+        self.open_key = tk.Label(box, text="", bg=PANEL, fg=FG, font=FONT_S, padx=8, pady=3)
+        self.open_key.pack(side="left")
+        small_button(box, "Set…", self._set_key).pack_configure(padx=(6, 0))
+        small_button(box, "Remove", lambda: self._key_captured(None, clear=True)).pack_configure(padx=(6, 0))
+        self.key_note = tk.Label(line, text="", bg=line.color, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                                 wraplength=panel.text_width - round(12 * self.app.scale))
+        self.key_note.grid(row=1, column=0, columnspan=2, sticky="w")
+        self._show_key()
+
         self._section(body, "Discord status")
         self.discord_on = self._check(body, 'Show "Playing Path of Exile 2" on Discord', "discord_enabled")
-        grid = self._grid(body)
-        tk.Label(grid, text="Character", bg=BG, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0, sticky="w")
-        self.character = tk.Label(grid, text="", bg=BG, fg=FG, font=FONT_S, anchor="w")
+        line = self._line(body)
+        tk.Label(line, text="Character", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
+                                                                                          sticky="w")
+        self.character = tk.Label(line, text="", bg=line.color, fg=FG, font=FONT_S, anchor="w")
         self.character.grid(row=0, column=1, sticky="w", pady=1)
-        tk.Label(body, text="Changes when another of your characters levels up or dies.",
-                 bg=BG, fg=DIM, font=FONT_S, anchor="w").pack(fill="x")
+        tk.Label(line, text="Changes when another of your characters levels up or dies.",
+                 bg=line.color, fg=DIM, font=FONT_S, anchor="w").grid(row=1, column=0, columnspan=2, sticky="w")
         self._check(body, "Show the location", "discord_show_area")
         self._check(body, "Show the character name", "discord_show_name")
-        grid = self._grid(body)
+        line = self._line(body)
         show_account = tk.BooleanVar(value=bool(self.app.config.get("discord_show_account")))
-        tk.Checkbutton(grid, text="Show the account name", variable=show_account, **CHECK_STYLE,
+        tk.Checkbutton(line, text="Show the account name", variable=show_account, **check_style(line.color),
                        command=lambda: self.app.set_config("discord_show_account", show_account.get())).grid(
             row=0, column=0, sticky="w")
-        self._entry(grid, 0, None, "discord_account", width=24, kind=str)
+        self._entry(line, None, "discord_account", width=24, kind=str)
         self._check(body, "Show link buttons under the status", "discord_buttons")
-        grid = self._grid(body)
         for i in (1, 2):
-            self._entry(grid, 2 * i - 2, f"Button {i} text", f"discord_button{i}_text", width=32, kind=str)
-            self._entry(grid, 2 * i - 1, f"Button {i} link", f"discord_button{i}_link", width=32, kind=str)
-        self.discord_status = tk.Label(body, text="", bg=BG, fg=DIM, font=FONT_S, anchor="w", justify="left",
-                                       wraplength=round(400 * self.app.scale))
-        self.discord_status.pack(fill="x", pady=(2, 0))
+            self._entry(self._line(body), f"Button {i} text", f"discord_button{i}_text", width=28, kind=str)
+            self._entry(self._line(body), f"Button {i} link", f"discord_button{i}_link", width=28, kind=str)
+        line = self._line(body)
+        self.discord_status = tk.Label(line, text="", bg=line.color, fg=DIM, font=FONT_S, anchor="w",
+                                       justify="left", wraplength=panel.text_width - round(12 * self.app.scale))
+        self.discord_status.grid(row=0, column=0, columnspan=2, sticky="w")
+
+        self._section(body, "Appearance")
+        line = self._line(body)
+        tk.Label(line, text="Window colour", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
+                                                                                              sticky="w")
+        box = tk.Frame(line, bg=line.color)
+        box.grid(row=0, column=1, sticky="w", pady=1)
+        tk.Label(box, text="", bg=BG, width=2, relief="flat", highlightthickness=1,
+                 highlightbackground=FG).pack(side="left", padx=(0, 6))  # the colour in use
+        self.color = tk.Entry(box, width=9, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
+        self.color.insert(0, cfg.get("window_color") or DEFAULT_COLOR)
+        self.color.pack(side="left", ipady=1)
+        self.color.bind("<Return>", lambda e: (self._color_typed(), "break")[1])
+        self.color.bind("<FocusOut>", lambda e: self._color_typed())
+        small_button(box, "Pick…", self._pick_color).pack_configure(padx=(6, 0))
+        small_button(box, "Default", lambda: self._set_color(DEFAULT_COLOR)).pack_configure(padx=(6, 0))
+        used = window_color(cfg.get("window_color"))
+        if parse_color(cfg.get("window_color")) not in (None, used):
+            tk.Label(line, text=f"Darkened to {used}, so the text stays readable.", bg=line.color, fg=DIM,
+                     font=FONT_S, anchor="w").grid(row=1, column=0, columnspan=2, sticky="w")
+        stripes = tk.BooleanVar(value=bool(cfg.get("stripes", True)))
+        line = self._line(body)
+        tk.Checkbutton(line, text="Rows in lighter and darker stripes", variable=stripes, **check_style(line.color),
+                       command=lambda: self.app.set_look("stripes", stripes.get())).grid(row=0, column=0,
+                                                                                         columnspan=2, sticky="w")
+        line = self._line(body)
+        tk.Label(line, text="Panel size: drag any edge or corner", bg=line.color, fg=FG, font=FONT_S,
+                 anchor="w").grid(row=0, column=0, sticky="w")
+        small_button(line, "Default size", self._default_size, side=None).grid(row=0, column=1, sticky="e")
+        line.columnconfigure(1, weight=1)
 
         self._section(body, "Price check")
-        grid = self._grid(body)
-        tk.Label(grid, text="League", bg=BG, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0, sticky="w")
+        line = self._line(body)
+        tk.Label(line, text="League", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0, sticky="w")
         self.league = tk.StringVar()
-        self.league_menu = tk.OptionMenu(grid, self.league, "")
+        self.league_menu = tk.OptionMenu(line, self.league, "")
         style_menu(self.league_menu)
         self.league_menu.grid(row=0, column=1, sticky="w", pady=1)
-        self._entry(grid, 1, "Rare mods: search from % of the roll", "min_roll_percent", kind=int, low=1, high=100)
-        self._entry(grid, 2, '"Not worth listing" below (ex)', "min_worth_ex", kind=float, low=0)
-        self._entry(grid, 3, "Panel distance from the cursor (px)", "popup_offset_px", kind=int, low=0, high=2000)
+        self._entry(self._line(body), "Rare mods: search from % of the roll", "min_roll_percent", kind=int, low=1,
+                    high=100)
+        self._entry(self._line(body), '"Not worth listing" below (ex)', "min_worth_ex", kind=float, low=0)
+        self._entry(self._line(body), "Panel distance from the cursor (px)", "popup_offset_px", kind=int, low=0,
+                    high=2000)
         self._check(body, "Close the panel when the mouse leaves it", "close_on_mouse_leave")
 
         self._section(body, "Program")
         self.autostart = tk.BooleanVar(value=os.path.exists(STARTUP_LINK))
-        tk.Checkbutton(body, text="Start with Windows", variable=self.autostart, command=self._autostart,
-                       **CHECK_STYLE).pack(anchor="w")
+        line = self._line(body)
+        tk.Checkbutton(line, text="Start with Windows", variable=self.autostart, command=self._autostart,
+                       **check_style(line.color)).grid(row=0, column=0, columnspan=2, sticky="w")
         bar = tk.Frame(body, bg=BG)
         bar.pack(fill="x", pady=(6, 0))
         small_button(bar, "Open logs folder", lambda: os.startfile(self.app.logs_dir))
@@ -1420,12 +3006,17 @@ class SettingsView:
     # building blocks ---------------------------------------------------------
     def _section(self, body, text):
         tk.Label(body, text=text, bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(10, 2))
+        self.rows_in_section = 0
 
-    def _grid(self, body):
-        grid = tk.Frame(body, bg=BG)
-        grid.pack(fill="x")
-        grid.columnconfigure(0, minsize=round(230 * self.app.scale))
-        return grid
+    def _line(self, body):
+        """One setting: a full-width stripe with the label in column 0 and the field in column 1."""
+        color = row_color(self.rows_in_section)
+        self.rows_in_section += 1
+        line = tk.Frame(body, bg=color, padx=4, pady=2)
+        line.pack(fill="x")
+        line.columnconfigure(0, minsize=round(214 * self.app.scale))
+        line.color = color
+        return line
 
     def _check(self, body, text, key):
         var = tk.BooleanVar(value=bool(self.app.config.get(key)))
@@ -1433,16 +3024,19 @@ class SettingsView:
         def changed():
             self.app.set_config(key, var.get())
 
-        tk.Checkbutton(body, text=text, variable=var, command=changed, **CHECK_STYLE).pack(anchor="w")
+        line = self._line(body)
+        tk.Checkbutton(line, text=text, variable=var, command=changed, **check_style(line.color)).grid(
+            row=0, column=0, columnspan=2, sticky="w")
         return var
 
-    def _entry(self, grid, row, label, key, width=8, kind=float, low=None, high=None):
+    def _entry(self, line, label, key, width=8, kind=float, low=None, high=None):
         if label is not None:  # None: column 0 already holds something (e.g. a checkbox)
-            tk.Label(grid, text=label, bg=BG, fg=FG, font=FONT_S, anchor="w").grid(row=row, column=0, sticky="w")
-        entry = tk.Entry(grid, width=width, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
+            tk.Label(line, text=label, bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
+                                                                                         sticky="w")
+        entry = tk.Entry(line, width=width, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
         value = self.app.config.get(key)
         entry.insert(0, "" if value is None else f"{value:g}" if isinstance(value, float) else str(value))
-        entry.grid(row=row, column=1, sticky="w", pady=1)
+        entry.grid(row=0, column=1, sticky="w", pady=1)
 
         def changed(event=None):
             text = entry.get().strip()
@@ -1502,6 +3096,70 @@ class SettingsView:
         self.discord_status.config(text="Discord: " + self.app.presence.status)
         self.frame.after(1500, self._tick)
 
+    KEY_NOTE = ("Works while the game or the panel is in front. The game gets the key too: pick one you do not "
+                "use in the game.")
+
+    def _show_key(self, note=None, color=DIM):
+        key = self.app.config.get("open_key")
+        self.open_key.config(text=combo_text(key) if key else "none", fg=FG if key else DIM)
+        self.key_note.config(text=note or self.KEY_NOTE, fg=color)
+
+    def _set_key(self):
+        if not self.app.keys.listening:
+            self._show_key("The keyboard listener is off (see the log), so no key can be set.", WARN)
+            return
+        self.app.capturing_key = True
+        self.open_key.config(text="press the keys…", fg=ACCENT)
+        self.key_note.config(text="Press the key, with Ctrl, Alt or Shift if you like. Esc cancels.", fg=ACCENT)
+        self.app.keys.capture(lambda key: self.app.events.put(("ui", lambda: self._key_captured(key))))
+
+    def _key_captured(self, key, clear=False):
+        app = self.app
+        app.keys.capture(None)
+        app.root.after(300, lambda: setattr(app, "capturing_key", False))  # after the panel saw the Esc
+        if not self.frame.winfo_exists():
+            return
+        if key is None and not clear:
+            self._show_key()
+            return
+        if key is not None and key["vk"] == 0x43 and key["ctrl"]:
+            self._show_key("Ctrl+C is the game's copy key: pick another one.", WARN)
+            return
+        app.config["open_key"] = None  # set_config compares: always save
+        app.set_config("open_key", key)
+        app.keys.open_key = key
+        note = None
+        if key is not None and not (key["ctrl"] or key["alt"]) and (0x30 <= key["vk"] <= 0x5A or key["vk"] == 0x20):
+            note = "A letter, digit or space without Ctrl or Alt also fires while you type in the game's chat."
+        self._show_key(note, WARN if note else DIM)
+        self.panel.give_back_focus()
+
+    def _color_typed(self):
+        text = self.color.get()
+        color = parse_color(text)
+        if color is None:
+            self.color.config(fg=LOW)
+            return
+        self.color.config(fg=FG)
+        self._set_color(color)
+
+    def _pick_color(self):
+        from tkinter import colorchooser
+        current = parse_color(self.color.get()) or DEFAULT_COLOR
+        picked = colorchooser.askcolor(color=current, parent=self.panel.win, title="Window colour")
+        if picked and picked[1]:
+            self._set_color(picked[1])
+
+    def _set_color(self, color):
+        color = parse_color(color)
+        if color and color != self.app.config.get("window_color"):
+            self.app.set_look("window_color", color)
+
+    def _default_size(self):
+        self.app.set_config("panel_width", PANEL_W)
+        self.app.set_config("panel_height", PANEL_H)
+        self.app.root.after(10, lambda: self.app.rebuild_panel("settings"))
+
     def _autostart(self):
         try:
             if self.autostart.get():
@@ -1517,7 +3175,7 @@ class SettingsView:
 
 
 CHECK_STYLE = dict(bg=BG, fg=FG, activebackground=BG, activeforeground=FG, selectcolor=PANEL, font=FONT_S,
-                   highlightthickness=0, bd=0)
+                   highlightthickness=0, bd=0)  # colours set by apply_theme()
 STARTUP_LINK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup",
                             "Nekoro PoE2 Helper.lnk")
 START_MENU_LINK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs",
@@ -1546,6 +3204,36 @@ def style_menu(button):
     button.config(bg=PANEL, fg=FG, activebackground=TOOL_HOVER, activeforeground=FG, relief="flat",
                   highlightthickness=0, bd=0, font=FONT_S, indicatoron=False, padx=8, pady=2, anchor="w")
     button["menu"].config(bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground=BG, font=FONT_S)
+
+
+def fill_listings(box, listings, with_item=False):
+    """The listings in stripes: price, age (or the item's name), seller; ×N marks a seller with several.
+    Cheapest first by the poe.ninja rates the prices above use (the trade site orders by its own rates, so a chaos
+    listing could stand before a cheaper exalted one); unknown currencies last."""
+    for child in box.winfo_children():
+        child.destroy()
+    listings = sorted(listings, key=lambda l: (l.exalted is None, l.exalted or 0))
+    counts = Counter(l.seller for l in listings)
+    box.columnconfigure(2, weight=1)
+    for i, listing in enumerate(listings):
+        color = stripe_row(box, i, 3, i)
+        price = f"{listing.amount:g} {listing.currency}"
+        tk.Label(box, text=price, bg=color, fg=FG, font=FONT_S, anchor="w", padx=4).grid(row=i, column=0,
+                                                                                      sticky="w", pady=1)
+        if with_item:
+            name = listing.item if len(listing.item) <= 34 else listing.item[:33] + "…"
+            tk.Label(box, text=name, bg=color, fg=FG, font=FONT_S, anchor="w").grid(row=i, column=1, sticky="w",
+                                                                                    padx=(10, 0))
+        else:
+            tk.Label(box, text=age(listing.indexed), bg=color, fg=DIM, font=FONT_S, anchor="e").grid(
+                row=i, column=1, sticky="e", padx=(16, 0))
+        repeated = counts[listing.seller] > 1  # one seller with several of the cheapest listings
+        seller = listing.seller + (f"  ×{counts[listing.seller]}" if repeated else "")
+        tk.Label(box, text=seller, bg=color, fg=ACCENT if repeated else DIM, font=FONT_S, anchor="w").grid(
+            row=i, column=2, sticky="w", padx=(10 if with_item else 16, 0))
+    if any(n > 1 for n in counts.values()):
+        tk.Label(box, text="×N = same seller listed N of these", bg=BG, fg=DIM, font=FONT_S).grid(
+            row=len(listings), column=0, columnspan=3, sticky="w", pady=(4, 0))
 
 
 class PriceView:
@@ -1606,31 +3294,35 @@ class PriceView:
         grid = tk.Frame(body, bg=BG)
         grid.pack(fill="x", pady=(8, 4))
         shown = [s for s in self.stats if s.stat_id or any(c.isdigit() for c in s.text)]
+        grid.columnconfigure(2, weight=1)
         for r, stat in enumerate(shown):
+            color = stripe_row(grid, r, 4, r)
             var = tk.BooleanVar(value=stat.checked)
-            box = tk.Checkbutton(grid, variable=var, bg=BG, activebackground=BG, selectcolor=PANEL,
+            box = tk.Checkbutton(grid, variable=var, bg=color, activebackground=color, selectcolor=PANEL,
                                  highlightthickness=0, bd=0)
             tag_color = TAG_COLORS.get(stat.tag[:1] if stat.kind != "pseudo" else "Total", DIM)
             tag_text = stat.tag
             if not tag_text and stat.roll is not None:  # uniques: how good the roll is, 100% = best
                 tag_text, tag_color = f"{stat.roll:.0%}", ACCENT if stat.roll >= GOOD_ROLL else DIM
-            tag = tk.Label(grid, text=tag_text, bg=BG, fg=tag_color, font=FONT_S, width=8, anchor="w")
-            text = tk.Label(grid, text=stat.text, bg=BG, fg=FG if stat.stat_id else DIM, font=FONT,
-                            anchor="w", wraplength=360, justify="left")
+            tag = tk.Label(grid, text=tag_text, bg=color, fg=tag_color, font=FONT_S, width=8, anchor="w")
+            text = tk.Label(grid, text=stat.text, bg=color, fg=FG if stat.stat_id else DIM, font=FONT,
+                            anchor="w", wraplength=self.panel.text_width - round(150 * self.app.scale),
+                            justify="left")
             entry = None
             if stat.stat_id:
-                box.grid(row=r, column=0, sticky="w")
+                box.grid(row=r, column=0, sticky="w", padx=(2, 0))
                 if stat.value is not None:
                     entry = tk.Entry(grid, width=6, bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
                                      font=FONT_S, justify="right")
                     if stat.min is not None:
                         entry.insert(0, f"{stat.min:g}")
-                    entry.grid(row=r, column=3, sticky="e", padx=(8, 0))
+                    entry.grid(row=r, column=3, sticky="e", padx=(8, 3), pady=2)
             tag.grid(row=r, column=1, sticky="w")
             text.grid(row=r, column=2, sticky="w")
             self.rows.append((stat, var, entry))
         if any(s.stat_id for s in shown):
-            tk.Label(grid, text="min", bg=BG, fg=DIM, font=FONT_S).grid(row=len(shown), column=3, sticky="e")
+            tk.Label(grid, text="min", bg=BG, fg=DIM, font=FONT_S).grid(row=len(shown), column=3, sticky="e",
+                                                                        padx=(0, 3))
         if any(s.roll is not None for s in shown) and self.item.rarity == "Unique":
             note = ("% = how good the roll is (100% = best). Rolls of 75% or more are checked:\n"
                     "the price is that of copies about as good." if any(s.auto for s in shown) else
@@ -1653,6 +3345,8 @@ class PriceView:
                                     relief="flat", font=FONT_S, padx=10, pady=3, activebackground=ACCENT,
                                     activeforeground=BG)
         self.search_btn.pack(side="left")
+        if any(s.stat_id for s in shown):
+            small_button(bar, "To market search", self._to_preset, side="right")
         self._result_labels(body)
 
     def _check(self, parent, text, var):
@@ -1665,7 +3359,7 @@ class PriceView:
         self.detail = tk.Label(body, text="", bg=BG, fg=DIM, font=FONT_S, anchor="w", justify="left")
         self.detail.pack(fill="x")
         self.warn = tk.Label(body, text="", bg=BG, fg=WARN, font=FONT_S, anchor="w", justify="left",
-                             wraplength=420)
+                             wraplength=self.panel.text_width)
         self.warn.pack(fill="x")
         self.listing_box = tk.Frame(body, bg=BG)
         self.listing_box.pack(fill="x", pady=(4, 0))
@@ -1696,6 +3390,14 @@ class PriceView:
                     stat.min = None
         options = Options(self.same_base.get(), self.min_ilvl.get())
         return build_query(self.item, self.stats, options)
+
+    def _to_preset(self):
+        """Opens the market search with this item's search (checked mods, min values), to change and save."""
+        query = self._query()["query"]  # with the min values from the fields
+        item = self.item
+        preset = {"name": item.name or item.base or "", "query": query}
+        log.info("Item %s taken into the market search", item.name or item.base)
+        self.panel.show_mods(preset)
 
     def _drop_auto(self):
         """Unchecks the mods checked for a good roll; True if there were any."""
@@ -1761,6 +3463,7 @@ class PriceView:
     def open_browser(self):
         if self.search_id:
             log.info("Opened in browser")
+            LIMITER.note("search")  # the browser searches again on this IP: the same limit
             webbrowser.open(site_url(self.app.league, self.search_id))
         else:
             self.search(then=self.open_browser)
@@ -1770,9 +3473,21 @@ class PriceView:
             self.panel.relayout()
 
     def _retry_after_block(self):
-        if self.alive() and self.panel.price is self and self.summary.cget("text") == "Searches paused":
+        if self.alive() and self.panel.price is self and self.summary.cget("text").startswith(
+                ("Searches paused", "Next search in")):
             log.info("Block over: searching the shown item again")
             self.search()
+
+    def _count_down(self, until):
+        """Keeps "Next search in N s" up to date while the program spaces searches out."""
+        if not self.alive() or not self.summary.cget("text").startswith("Next search in"):
+            return
+        left = max(0, math.ceil(until - time.time()))
+        minutes, seconds = divmod(left, 60)
+        self.summary.config(text=f"Next search in {minutes} min {seconds} s" if minutes else
+                            f"Next search in {seconds} s")
+        if left > 0:
+            self.frame.after(1000, lambda: self._count_down(until))
 
     def show_wait(self, seconds):
         if self.summary.cget("text").startswith(("Searching", "Waiting")):
@@ -1787,10 +3502,18 @@ class PriceView:
             self.summary.config(text="Searches paused")
             minutes, seconds = divmod(err.wait, 60)
             left = f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
-            self.detail.config(text=f"The trade site limit was reached: searches wait {left}.\n"
-                                    "This item is searched again by itself then (if it is still shown).")
+            if err.own:
+                self.summary.config(text=f"Next search in {left}")
+                self.detail.config(text="Many searches in a short time: the program waits, so the trade site\n"
+                                        "does not block searches for 10 minutes. This item is searched by\n"
+                                        "itself then (if it is still shown). Price history keeps earlier ones.")
+            else:
+                self.detail.config(text=f"The trade site limit was reached: searches wait {left}.\n"
+                                        "This item is searched again by itself then (if it is still shown).")
             if err.wait <= 1800:
                 self.frame.after((err.wait + 3) * 1000, self._retry_after_block)
+            if err.own:
+                self._count_down(time.time() + err.wait)
             self._relayout()
             return
         if err:
@@ -1824,20 +3547,7 @@ class PriceView:
         self.detail.config(text=f"{sell}cheapest {fmt(a.cheapest)} · {result.total} listings · typical = median "
                                 f"of the {min(TYPICAL_OF, len(result.listings))} cheapest")
         self.warn.config(text="\n".join("⚠ " + w for w in ([self.note] if self.note else []) + a.warnings))
-        counts = Counter(l.seller for l in result.listings)
-        for i, listing in enumerate(result.listings):
-            price = f"{listing.amount:g} {listing.currency}"
-            tk.Label(self.listing_box, text=price, bg=BG, fg=FG, font=FONT_S, anchor="w").grid(
-                row=i, column=0, sticky="w")
-            tk.Label(self.listing_box, text=age(listing.indexed), bg=BG, fg=DIM, font=FONT_S, anchor="e").grid(
-                row=i, column=1, sticky="e", padx=(16, 0))
-            repeated = counts[listing.seller] > 1  # one seller with several of the cheapest listings
-            seller = listing.seller + (f"  ×{counts[listing.seller]}" if repeated else "")
-            tk.Label(self.listing_box, text=seller, bg=BG, fg=ACCENT if repeated else DIM, font=FONT_S,
-                     anchor="w").grid(row=i, column=2, sticky="w", padx=(16, 0))
-        if any(n > 1 for n in counts.values()):
-            tk.Label(self.listing_box, text="×N = same seller listed N of these", bg=BG, fg=DIM,
-                     font=FONT_S).grid(row=len(result.listings), column=0, columnspan=3, sticky="w", pady=(4, 0))
+        fill_listings(self.listing_box, result.listings)
         self._relayout()
 
     def _show_currency(self, value, err):

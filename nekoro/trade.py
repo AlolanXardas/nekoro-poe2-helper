@@ -21,6 +21,7 @@ class Listing:
     exalted: float = None
     indexed: str = ""
     seller: str = "?"
+    item: str = ""  # "Name, Base" of the listed item (shown in the market search)
 
 
 @dataclass
@@ -74,13 +75,17 @@ def build_query(item, stats, options):
     return {"query": query, "sort": {"price": "asc"}}
 
 
-def search(league, query, prices, count=10):
-    found = request_json(search_url(league), data=query, limiter_key="search")
-    result = Result(found["id"], found.get("total", 0))
-    ids = found.get("result", [])[:count]
+def search_ids(league, query):
+    """The search alone: {"id", "total", "result": [listing ids, cheapest first, up to 100]}."""
+    return request_json(search_url(league), data=query, limiter_key="search")
+
+
+def fetch_listings(ids, search_id, prices):
+    """Price, seller and item of the given listing ids (at most 10 per request, as the trade site allows)."""
+    listings = []
     if not ids:
-        return result
-    url = f"{TRADE_API}/fetch/{','.join(ids)}?query={found['id']}"
+        return listings
+    url = f"{TRADE_API}/fetch/{','.join(ids[:10])}?query={search_id}"
     fetched = request_json(url, limiter_key="fetch")
     for entry in fetched.get("result", []):
         if not entry:
@@ -92,9 +97,19 @@ def search(league, query, prices, count=10):
         amount, currency = price["amount"], price.get("currency", "")
         account = listing.get("account") or {}
         seller = account.get("name") or account.get("lastCharacterName") or "?"
-        result.listings.append(
-            Listing(amount, currency, prices.to_exalted(amount, currency), listing.get("indexed", ""), seller)
+        info = entry.get("item") or {}
+        base = info.get("typeLine") or info.get("baseType") or ""
+        name = ", ".join(x for x in (info.get("name"), base) if x)
+        listings.append(
+            Listing(amount, currency, prices.to_exalted(amount, currency), listing.get("indexed", ""), seller, name)
         )
+    return listings
+
+
+def search(league, query, prices, count=10):
+    found = search_ids(league, query)
+    result = Result(found["id"], found.get("total", 0))
+    result.listings = fetch_listings(found.get("result", [])[:count], found["id"], prices)
     return result
 
 
@@ -171,3 +186,35 @@ def age(indexed):
     if hours < 48:
         return f"{hours:.0f} h"
     return f"{hours / 24:.0f} d"
+
+
+MOD_MODES = ("and", "count", "weight")
+
+
+def build_mod_query(preset):
+    """Trade query of a saved search in the shape of the first 1.1.0 test builds (market.preset_query converts
+    those): {"category", "rarity", "mode" ("and": every mod, "count": at least "count" of them, "weight": weighted
+    sum of at least "weight_min", best first), "stats": [{"id", "min", "weight"}]}."""
+    mode = preset.get("mode") if preset.get("mode") in MOD_MODES else "and"
+    filters = []
+    for stat in preset.get("stats", []):
+        value = {}
+        if stat.get("min") is not None:
+            value["min"] = stat["min"]
+        if mode == "weight":
+            value["weight"] = stat.get("weight") if stat.get("weight") is not None else 1
+        filters.append({"id": stat["id"], "value": value})
+    group = {"type": mode, "filters": filters}
+    if mode == "count":
+        group["value"] = {"min": max(1, min(len(filters), int(preset.get("count") or 1)))}
+    elif mode == "weight" and preset.get("weight_min") is not None:
+        group["value"] = {"min": preset["weight_min"]}
+    query = {"status": {"option": "securable"}, "stats": [group]}
+    type_filters = {}
+    if preset.get("category"):
+        type_filters["category"] = {"option": preset["category"]}
+    if preset.get("rarity"):
+        type_filters["rarity"] = {"option": preset["rarity"]}
+    if type_filters:
+        query["filters"] = {"type_filters": {"filters": type_filters}}
+    return {"query": query, "sort": {"statgroup.0": "desc"} if mode == "weight" else {"price": "asc"}}

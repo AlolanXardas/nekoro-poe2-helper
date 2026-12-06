@@ -343,10 +343,6 @@ class Presence:
         self._pictures_for = (client_id, time.time())
         return self.pictures
 
-    def wanted_pictures(self):
-        """Picture names the classes of the known characters would use."""
-        return sorted({picture_name(c["class"]) for c in self.characters()[0].values()})
-
     def poke(self):
         """Settings changed: apply them now instead of within 3 s."""
         self.wake.set()

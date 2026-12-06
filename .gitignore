@@ -1,5 +1,6 @@
 # personal settings and data, made on the first run
 config.json
+presets.json
 cache/
 logs/
 .write_test

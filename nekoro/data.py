@@ -19,7 +19,8 @@ NINJA_TYPES = [
 
 
 def cached_json(path, url, max_age):
-    if os.path.exists(path) and time.time() - os.path.getmtime(path) < max_age:
+    """max_age 0: always asks the site (the cached copy is used only if that fails)."""
+    if max_age and os.path.exists(path) and time.time() - os.path.getmtime(path) < max_age:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
     try:
@@ -34,13 +35,13 @@ def cached_json(path, url, max_age):
     return data
 
 
-def load_stats(cache_dir):
-    return cached_json(os.path.join(cache_dir, "stats.json"), f"{TRADE_API}/data/stats", 86400)
+def load_stats(cache_dir, max_age=86400):
+    return cached_json(os.path.join(cache_dir, "stats.json"), f"{TRADE_API}/data/stats", max_age)
 
 
-def load_uniques(cache_dir):
+def load_uniques(cache_dir, max_age=86400):
     """(name, base type) of every unique item, from the trade site's item list (cached for a day)."""
-    data = cached_json(os.path.join(cache_dir, "items.json"), f"{TRADE_API}/data/items", 86400)
+    data = cached_json(os.path.join(cache_dir, "items.json"), f"{TRADE_API}/data/items", max_age)
     out = []
     for group in data.get("result", []):
         for entry in group.get("entries", []):
@@ -49,15 +50,88 @@ def load_uniques(cache_dir):
     return out
 
 
-def resolve_league(cache_dir, setting):
+# Leagues that are never "the current league": permanent ones, and the one early access characters move to
+# at 1.0 (2026-12-11, GGG's 1.0 FAQ: "Early Access", no new characters there).
+PERMANENT_LEAGUES = ("Standard", "Hardcore", "Early Access")
+
+
+def is_trade_league(name):
+    """A challenge league to price in automatically: not permanent, hardcore, solo self-found or ruthless."""
+    low = name.lower()
+    if name in PERMANENT_LEAGUES or low.startswith(("hc ", "early access", "hardcore")):
+        return False
+    return not any(word in low for word in ("ssf", "hardcore", "ruthless", "(pl"))
+
+
+def league_list(cache_dir, max_age=3600):
+    data = cached_json(os.path.join(cache_dir, "leagues.json"), f"{TRADE_API}/data/leagues", max_age)
+    return [league["id"] for league in data.get("result", []) if league.get("id")]
+
+
+def load_filter_groups(cache_dir, max_age=86400):
+    """The trade site's filter groups (status, type, equipment, requirements, endgame, misc, trade) as it sends them:
+    [{"id", "title", "filters": [{"id", "text", "minMax", "option": {"options": [{"id", "text"}]}, "input"}]}]."""
+    data = cached_json(os.path.join(cache_dir, "filters.json"), f"{TRADE_API}/data/filters", max_age)
+    return [g for g in data.get("result", []) if isinstance(g, dict) and g.get("id")]
+
+
+def load_item_names(cache_dir, max_age=86400):
+    """Everything the trade site's "Search Items" box knows: [(name or None, base type, group label)]: uniques
+    with their base, and every base type."""
+    data = cached_json(os.path.join(cache_dir, "items.json"), f"{TRADE_API}/data/items", max_age)
+    out = []
+    for group in data.get("result", []):
+        label = group.get("label") or group.get("id") or ""
+        for entry in group.get("entries", []):
+            if entry.get("type"):
+                out.append((entry.get("name") if entry.get("flags", {}).get("unique") else None, entry["type"], label))
+    return out
+
+
+def stat_choices(stats_data):
+    """Every searchable mod: [(text, group label, id)], from the trade site's stat list."""
+    out = []
+    for group in stats_data.get("result", []):
+        label = group.get("label") or group.get("id") or ""
+        for entry in group.get("entries", []):
+            if entry.get("id") and entry.get("text"):
+                out.append((entry["text"], label, entry["id"]))
+    return out
+
+
+def resolve_league(cache_dir, setting, max_age=3600):
+    """The league to price in. "auto": the newest challenge league; when a new league starts (it appears in the
+    trade site's list) it is preferred over older ones that are still listed. The time each league was first
+    seen is kept in cache/leagues_seen.json."""
     if setting and setting != "auto":
         return setting
-    data = cached_json(os.path.join(cache_dir, "leagues.json"), f"{TRADE_API}/data/leagues", 3600)
-    for league in data["result"]:
-        name = league["id"]
-        if name not in ("Standard", "Hardcore") and not name.startswith("HC ") and "SSF" not in name:
-            return name
-    return "Standard"
+    names = league_list(cache_dir, max_age)
+    path = os.path.join(cache_dir, "leagues_seen.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    now = time.time()
+    first_time = not seen
+    added = False
+    for name in names:
+        if name not in seen:
+            seen[name] = 0 if first_time else now  # the first run: no league counts as new
+            added = True
+    if added:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(seen, f)
+        except OSError:
+            pass
+    candidates = [n for n in names if is_trade_league(n)]
+    if not candidates:
+        return "Standard"
+    # newest first; leagues first seen together keep the site's order
+    return max(candidates, key=lambda n: (seen.get(n, 0), -names.index(n)))
 
 
 def search_url(league):

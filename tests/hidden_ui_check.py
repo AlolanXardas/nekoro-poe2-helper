@@ -29,7 +29,7 @@ ui.App._poll_clipboard = lambda self: None  # do not react to the real clipboard
 ui.App._poll_pointer = lambda self: None
 
 app = ui.App(ROOT)
-BUSY = ("Searching…", "Checking poe.ninja…")
+BUSY = ("Searching…", "Checking poe.ninja…", "Waiting")
 
 
 def price_state():
@@ -74,7 +74,7 @@ def step():
     expect = state["expect"]
     if expect == "price":
         s, d, p = price_state()
-        if s in BUSY and state["waited"] < 150:
+        if s.startswith(BUSY) and state["waited"] < 150:
             state["waited"] += 1; app.root.after(200, step); return
         print("   checked:", [(st.text[:30], st.min) for st, var, e in p.rows if var.get()], "note:", p.note)
         print(f"   rows {len(p.rows)} | {s} | {d} | warn {p.warn.cget('text')!r} | listings {len(p.listing_box.winfo_children())}")

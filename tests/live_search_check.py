@@ -1,6 +1,6 @@
 """End-to-end check without the popup: parse -> match -> query -> search -> estimate.
 Uses 2 trade searches and poe.ninja. Run: python -I tests/live_search_check.py"""
-import json, os, sys
+import os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from nekoro.data import Prices, load_stats, resolve_league, site_url, cached_json, TRADE_API

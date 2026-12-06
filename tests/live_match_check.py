@@ -1,10 +1,10 @@
 """Checks the matcher against real listings: every mod description must map to the stat the
 trade site reports for it. Uses a few trade searches. Run: python -I tests/live_match_check.py"""
-import json, os, re, sys
+import json, os, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from nekoro.data import TRADE_API, search_url, resolve_league
-from nekoro.item import clean_line, CATEGORIES
+from nekoro.item import clean_line
 from nekoro.matcher import StatMatcher
 from nekoro.net import request_json
 

@@ -1,27 +1,38 @@
 """HTTP helpers and a rate limiter that follows the limits the trade site reports."""
 import json
 import logging
+import math
 import threading
 import time
 import urllib.error
 import urllib.request
 
-USER_AGENT = "NekoroPoE2Helper/1.0"
+from . import __version__
+
+USER_AGENT = f"NekoroPoE2Helper/{__version__}"
 log = logging.getLogger("nekoro")
 
 # Waits longer than this are reported to the user instead of blocking the search.
 MAX_SILENT_WAIT = 20
-# Share of each short limit (up to 10 min) the program uses; the trade site also blocks below its stated
-# limits (2026-11-26: a 600 s block at 6 of 60 s and 13 of 300 s), so the rest is kept free.
+# Share of each short limit (up to 10 min) the program uses of the limits the site states.
 SHARE = 0.75
 CAREFUL_SHARE = 0.5  # ...after a block, for CAREFUL_S
 CAREFUL_S = 600
+# The trade site also blocks searches for 600 s far below its stated limits: a 429 without a limit state,
+# answered at once (2026-11-26: the 14th search in 300 s, 2026-12-05: the 16th in 113 s, both with 13-15
+# searches in the last 300 s). So the program keeps its own, stricter caps: (max requests, seconds).
+# They count the site's own numbers too (the browser on this IP), and requests from before a restart.
+SAFE_RULES = {"search": [(3, 10), (6, 60), (10, 300)]}
+CAREFUL_SAFE_RULES = {"search": [(2, 10), (4, 60), (6, 300)]}  # for CAREFUL_S after a block
+KEEP_SENT_S = 900  # request times kept in the state file
 
 
 class RateLimitError(Exception):
-    def __init__(self, wait):
-        super().__init__(f"Trade site limit reached, try again in {wait} s")
+    def __init__(self, wait, own=False):
+        # own: the program's own spacing of searches (no block from the site)
+        super().__init__(f"{'Searches spaced out' if own else 'Trade site limit reached'}, try again in {wait} s")
         self.wait = wait
+        self.own = own
 
 
 class RateLimiter:
@@ -39,11 +50,12 @@ class RateLimiter:
         self.blocked_until = 0.0
         self.careful_until = 0.0  # after a block: use only CAREFUL_SHARE of the limits
         self.state_file = None
+        self.sent_file = None
         self.seen_rules = {}  # key -> last logged limit headers
         self.on_wait = None  # on_wait(seconds) is called from the waiting thread while a request waits
 
-    def load(self, path):
-        """Remembers a trade site block across restarts, so a restart does not send more requests."""
+    def load(self, path, sent_path=None):
+        """Remembers a trade site block and the last requests across restarts, so a restart does not send more."""
         self.state_file = path
         try:
             with open(path, encoding="utf-8") as f:
@@ -51,13 +63,88 @@ class RateLimiter:
             self.careful_until = self.blocked_until + CAREFUL_S
         except (OSError, ValueError):
             pass
+        self.sent_file = sent_path
+        if sent_path:
+            try:
+                with open(sent_path, encoding="utf-8") as f:
+                    saved = json.load(f)
+                now = time.time()
+                self.sent = {k: [float(t) for t in v if now - float(t) < KEEP_SENT_S] for k, v in saved.items()}
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
 
-    def _allowed(self, max_hits, period, now):
-        """How many requests of a rule the program lets itself use."""
-        if period > 600:  # long windows (hours): the count includes old requests, keep the old small reserve
-            return max(1, max_hits - 2)
-        share = CAREFUL_SHARE if now < self.careful_until else SHARE
-        return max(1, int(max_hits * share))
+    def _save_sent(self):
+        if not self.sent_file:
+            return
+        now = time.time()
+        keep = {k: [t for t in v if now - t < KEEP_SENT_S] for k, v in self.sent.items()}
+        try:
+            with open(self.sent_file, "w", encoding="utf-8") as f:
+                json.dump(keep, f)
+        except OSError:
+            pass
+
+    def _caps(self, key, now):
+        """(allowed requests, period, own) for every rule: the stated ones (a share of them) and the own ones."""
+        careful = now < self.careful_until
+        caps = {}
+        for max_hits, period in self.rules.get(key, []):
+            if period > 600:  # long windows (hours): the count includes old requests, keep the old small reserve
+                allowed = max(1, max_hits - 2)
+            else:
+                allowed = max(1, int(max_hits * (CAREFUL_SHARE if careful else SHARE)))
+            caps[period] = (allowed, False)
+        for allowed, period in (CAREFUL_SAFE_RULES if careful else SAFE_RULES).get(key, []):
+            if period not in caps or allowed < caps[period][0]:
+                caps[period] = (allowed, True)
+        return [(allowed, period, own) for period, (allowed, own) in sorted(caps.items())]
+
+    def _used(self, key, period, sent, now):
+        """Requests in the last period seconds: own ones, or the site's count (all programs on this IP) if higher."""
+        inside = [t for t in sent if now - t < period]
+        used = len(inside)
+        state = self.state.get(key)
+        if state and now - state[1] < period and period in state[2]:
+            used = max(used, state[0][state[2].index(period)] + sum(1 for t in sent if t > state[1]))
+        return used, inside
+
+    def wait_time(self, key):
+        """Seconds until a request may go out now (0: at once); the block, if any, included."""
+        with self.lock:
+            now = time.time()
+            if now < self.blocked_until:
+                return self.blocked_until - now
+            return self._wait(key, self.sent.get(key, []), now)[0]
+
+    def _wait(self, key, sent, now):
+        wait, own = 0.0, False
+        for allowed, period, rule_own in self._caps(key, now):
+            used, inside = self._used(key, period, sent, now)
+            if used >= allowed:
+                # the oldest request that must leave the window before one more fits
+                k = used - allowed
+                oldest = inside[k] if k < len(inside) else (inside[-1] if inside else now)
+                this = max(oldest + period - now, 1.0)
+                if this > wait:
+                    wait, own = this, rule_own
+        return wait, own
+
+    def headroom(self, key):
+        """True when at most half of every limit is in use (and no block): background checks (watched market
+        searches) go out only then, so the user's own price checks always find room."""
+        with self.lock:
+            now = time.time()
+            if now < self.blocked_until:
+                return False
+            sent = [t for t in self.sent.get(key, []) if now - t < 21600]
+            return all(self._used(key, period, sent, now)[0] < allowed // 2 for allowed, period, _ in
+                       self._caps(key, now))
+
+    def note(self, key):
+        """A request made outside the program on this IP (the search opened in the browser) uses the limit too."""
+        with self.lock:
+            self.sent.setdefault(key, []).append(time.time())
+            self._save_sent()
 
     def _block(self, until):
         if until <= self.blocked_until:
@@ -80,21 +167,14 @@ class RateLimiter:
                     raise RateLimitError(int(self.blocked_until - now) + 1)
                 sent = [t for t in self.sent.get(key, []) if now - t < 21600]
                 self.sent[key] = sent
-                wait = 0.0
-                state = self.state.get(key)
-                for i, (max_hits, period) in enumerate(self.rules.get(key, [])):
-                    inside = [t for t in sent if now - t < period]
-                    used = len(inside)
-                    if state and i < len(state[0]) and now - state[1] < period:
-                        used = max(used, state[0][i] + sum(1 for t in sent if t > state[1]))
-                    # the browser on this IP uses the same limits, and the site blocks early: leave room
-                    if used >= self._allowed(max_hits, period, now):
-                        wait = max(wait, (inside[0] + period - now) if inside else period)
+                # the browser on this IP uses the same limits, and the site blocks early: leave room
+                wait, own = self._wait(key, sent, now)
                 if wait <= 0:
                     sent.append(now)
+                    self._save_sent()
                     return
                 if wait > MAX_SILENT_WAIT:
-                    raise RateLimitError(int(wait) + 1)
+                    raise RateLimitError(math.ceil(wait), own)
             log.info("Waiting %.1f s for the %s limit", wait, key)
             if self.on_wait:
                 self.on_wait(wait)
@@ -118,7 +198,7 @@ class RateLimiter:
                 ]
             if state:
                 parts = [s.split(":") for s in state.split(",")]
-                self.state[key] = ([int(p[0]) for p in parts], time.time())
+                self.state[key] = ([int(p[0]) for p in parts], time.time(), [int(p[1]) for p in parts])
                 restricted = max(int(p[2]) for p in parts)
                 if restricted > 0:
                     self._block(time.time() + restricted)
@@ -156,6 +236,10 @@ def request_json(url, data=None, limiter_key=None, timeout=15):
         if limiter_key or trade_site:
             LIMITER.after(limiter_key or "data", err.headers, err.code)
         if err.code == 429:
+            try:
+                log.warning("429 body: %s", err.read().decode("utf-8", "replace")[:300])
+            except OSError:
+                pass
             raise RateLimitError(int(err.headers.get("Retry-After") or 60)) from None
         detail = err.read().decode("utf-8", "replace")[:300]
         raise RuntimeError(f"HTTP {err.code}: {detail}") from None
