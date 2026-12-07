@@ -10,6 +10,8 @@ import math
 import os
 import queue
 import threading
+import subprocess
+import sys
 import time
 import shutil
 import tkinter as tk
@@ -27,7 +29,7 @@ from .keys import CopyKeyWatcher, combo_text, is_game
 from .matcher import GOOD_ROLL, StatMatcher, apply_defaults
 from . import __version__
 from . import regex as stash_regex
-from .net import LIMITER, RateLimitError
+from .net import LIMITER, PACES, RateLimitError
 from .presence import DEFAULT_BUTTONS, Presence
 from .presets import Presets
 from .trade import TYPICAL_OF, Options, Result, age, analyze, build_query, estimate, fetch_listings, search, search_ids
@@ -66,8 +68,24 @@ RARITY_COLORS = {
     "Gem": "#1ba29b", "Currency": "#aa9e82",
 }
 TAG_COLORS = {"P": "#7fb2ff", "S": "#ffb27f", "Total": "#9be29b"}
-FONT, FONT_B, FONT_S = ("Segoe UI", 10), ("Segoe UI", 10, "bold"), ("Segoe UI", 9)
-FONT_BIG = ("Segoe UI", 14, "bold")
+# Text size (Settings > Appearance, config text_size): points added to every font; set by apply_fonts().
+TEXT_SIZES = [(-1, "Small"), (0, "Normal"), (1, "Large"), (2, "Very large")]
+FONT = FONT_B = FONT_S = FONT_BIG = FONT_TITLE = FONT_H = None
+
+
+def apply_fonts(step=0):
+    """Sets the fonts every view is built with: text, bold, small, the big price, view titles, section heads."""
+    global FONT, FONT_B, FONT_S, FONT_BIG, FONT_TITLE, FONT_H
+    step = step if step in dict(TEXT_SIZES) else 0
+    FONT, FONT_B, FONT_S = ("Segoe UI", 10 + step), ("Segoe UI", 10 + step, "bold"), ("Segoe UI", 9 + step)
+    FONT_BIG = ("Segoe UI", 14 + step, "bold")
+    FONT_TITLE = ("Segoe UI", 13 + step, "bold")
+    FONT_H = ("Segoe UI", 11 + step, "bold")
+    if "CHECK_STYLE" in globals():
+        CHECK_STYLE["font"] = FONT_S
+
+
+apply_fonts()
 
 
 
@@ -178,14 +196,16 @@ REGEX_HELP = (
     "The game reads at most 250 characters."
 )
 SETTINGS_HELP = (
+    "Click a category to show or hide its settings.\n"
     "Keys: the game copies an item with Ctrl+C (Ctrl+Alt+C adds the mod tiers);\n"
     "the program reads the copy and checks its price. 'Only Ctrl+Alt+C' lets you copy\n"
     "items with Ctrl+C without a price check (no trade site search).\n"
     "The panel key is only listened to: the game gets it too.\n"
     "Discord status: your Discord profile shows that you play Path of Exile 2,\n"
     "with your class or ascendancy and its picture, level and area.\n"
-    "The character changes when another of yours levels up or dies: the game\n"
-    "does not tell which one is logged in.\n"
+    "The character changes when another of yours levels up or dies: the game's\n"
+    "log does not tell which one is logged in. 'Use Steam for exact info' reads it\n"
+    "from your public Steam profile instead, when you play from Steam.\n"
     "The link buttons under the status are for others to click; change or hide them."
 )
 ABOUT_HELP = (
@@ -224,9 +244,11 @@ DEFAULT_CONFIG = {
     "min_roll_percent": 85,
     "listings": 10,
     "min_open_s": 4,  # before this the popup ignores the mouse unless it was hovered
-    "far_away_px": 700,  # not hovered: closes when the mouse moves this far from where it opened
+    "far_away_px": 400,  # not hovered: closes when the mouse moves this far from where it opened (was 700)
     "leave_margin_px": 120,  # hovered: closes when the mouse is this far outside the popup...
     "leave_delay_s": 0.5,  # ...for this long
+    "text_size": 0,  # points added to every font, TEXT_SIZES (Settings > Appearance)
+    "search_pace": "safe",  # trade search pace, net.PACES (Settings > Price check)
     "min_worth_ex": 1,  # items typically cheaper than this are marked "not worth listing"
     "close_on_mouse_leave": False,  # true: the popup closes when the mouse leaves it (rules above)
     "popup_offset_px": 160,  # how far from the cursor the popup opens (left of it on the right half of the screen)
@@ -235,8 +257,10 @@ DEFAULT_CONFIG = {
     # an ID is public, it only names the app Discord shows. Anyone may use their own instead.
     "discord_client_id": "1575639047634817034",
     "discord_large_image": "poe2",  # Rich Presence picture name of the logo in that application (skipped if missing)
+    "discord_use_steam": False,  # Discord status from what Steam shows friends (steam.py), log as fallback
     "discord_show_area": True,
     "discord_show_name": False,  # character name in the status (off: class and level only)
+    "discord_name_order": "account",  # account and character names after the area: "account" or "character" first
     "discord_show_account": False,  # account name in the status, so friends can add you
     "discord_account": ACCOUNT_HINT,
     "discord_buttons": True,  # link buttons under the status (others see them)
@@ -257,6 +281,11 @@ DEFAULT_CONFIG = {
     "watch_minutes": DEFAULT_MINUTES,  # watched market searches (Saved tab) are checked this often
     "watch_sound": True,  # a sound with the note about new listings
 }
+SEARCH_PACES = [("safe", "Safe"), ("fast", "Fast")]
+SEARCH_PACE_NOTE = ("Safe keeps well under the trade site's limits: a few searches may wait some seconds. Fast uses "
+                    "the limits the site states, like other price checkers; the site then pauses all searches for 10 "
+                    "minutes now and then (also in your browser).")
+NAME_ORDERS = [("account", "Account, then character"), ("character", "Character, then account")]
 PRICE_KEYS = [("both", "Ctrl+Alt+C or Ctrl+C"), ("advanced", "Only Ctrl+Alt+C"), ("plain", "Only Ctrl+C")]
 
 
@@ -292,6 +321,9 @@ def load_config(path):
             return config
     config.update(saved)
     config.pop("theme", None)  # 1.1.0 test builds had named themes; the colour is "window_color" now
+    if saved.get("far_away_px") == 700:  # the old default (until 1.1.0), lowered at the user's wish
+        config["far_away_px"] = 400
+        saved = {}  # written back below
     try:
         config["listings"] = max(1, min(10, int(config["listings"])))  # the trade site fetches up to 10 at once
     except (TypeError, ValueError):
@@ -337,8 +369,10 @@ class App:
         self.presets = Presets(os.path.join(data_dir, "presets.json"))
         self._stat_list = None  # every searchable mod, for the market search
         self.market_data = None  # (filter groups, item names) for the market search, once loaded
+        self.settings_open = set()  # Settings categories opened (kept while the program runs)
         self.config = load_config(self.config_path)
         apply_theme(self.config.get("window_color"), self.config.get("stripes", True))
+        apply_fonts(self.config.get("text_size", 0))
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("Nekoro PoE2 Helper")
@@ -362,7 +396,8 @@ class App:
         self.events = queue.Queue()  # the only way other threads talk to Tk
         self.tray = TrayIcon(icon, "Nekoro PoE2 Helper: running", self.tray_menu,
                              lambda: self.events.put(("ui", self._tray_click)),
-                             lambda: self.events.put(("ui", self._check_clipboard)))
+                             lambda: self.events.put(("ui", self._check_clipboard)),
+                             lambda: self.events.put(("ui", self.quit)))
         self.keys = CopyKeyWatcher(
             lambda game, seq, alt: self.events.put(("ui", lambda: self._on_copy_key(game, seq, alt))),
             lambda front: self.events.put(("ui", lambda: self._on_open_key(front))))
@@ -385,6 +420,7 @@ class App:
         self.clip_seq = user32.GetClipboardSequenceNumber()
         LIMITER.load(os.path.join(self.cache_dir, "trade_blocked_until.txt"),
                      os.path.join(self.cache_dir, "trade_requests.json"))
+        LIMITER.pace = self.config.get("search_pace") if self.config.get("search_pace") in PACES else "safe"
         LIMITER.on_wait = lambda seconds: self.events.put(("ui", lambda: self._show_wait(seconds)))
         threading.Thread(target=self._load, daemon=True).start()
         log.info("Clipboard listener: %s, copy key listener: %s", "on" if self.tray.listening else "off, polling",
@@ -691,6 +727,7 @@ class App:
             return
         self.set_config(key, value)
         apply_theme(self.config.get("window_color"), self.config.get("stripes", True))
+        apply_fonts(self.config.get("text_size", 0))
         self.root.after(10, self.rebuild_panel)
 
     def rebuild_panel(self, view="settings"):
@@ -1469,7 +1506,7 @@ class SearchView:
         self.names = []  # (name, kind, base)
         self.shown = []
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Search a price", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Search a price", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         tk.Label(body, text=f"Currency or unique · {self.app.league}", bg=BG, fg=DIM, font=FONT_S,
                  anchor="w").pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -1573,7 +1610,7 @@ class RatesView:
         self.values = {}  # name -> divine value
         self.shown_at = None
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Currency rates", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Currency rates", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         self.info = tk.Label(body, text="poe.ninja", bg=BG, fg=DIM, font=FONT_S, anchor="w")
         self.info.pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -1716,7 +1753,7 @@ class HistoryView:
         self.panel, self.app = panel, panel.app
         self.by_price = False
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Price history", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Price history", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         self.info = tk.Label(body, text="", bg=BG, fg=DIM, font=FONT_S, anchor="w")
         self.info.pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -1810,7 +1847,7 @@ class RegexView:
             pass
         chosen = saved.get("chosen", {})
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Stash search regex", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Stash search regex", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         tk.Label(body, text="Pick mods, Copy, then Ctrl+V in the stash or vendor search box.", bg=BG, fg=DIM,
                  font=FONT_S, anchor="w").pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -1824,7 +1861,7 @@ class RegexView:
             col.grid(row=0, column=c, sticky="nw", padx=(0, 18) if c == 0 else 0)
             r = 0
             for group in groups:
-                tk.Label(col, text=group, bg=BG, fg=DIM, font=FONT_S, anchor="w").grid(
+                tk.Label(col, text=group, bg=BG, fg=ACCENT, font=FONT_H, anchor="w").grid(
                     row=r, column=0, columnspan=2, sticky="w", pady=(6 if r else 0, 0))
                 r += 1
                 n = 0
@@ -1865,7 +1902,7 @@ class RegexView:
         self.status = tk.Label(bar, text="", bg=BG, fg=DIM, font=FONT_S)
         self.status.pack(side="left", padx=(6, 0))
 
-        tk.Label(body, text="Saved regexes", bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(12, 2))
+        tk.Label(body, text="Saved regexes", bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(12, 2))
         tk.Label(body, text="The box above can also be typed in (e.g. a regex from a website).", bg=BG, fg=DIM,
                  font=FONT_S, anchor="w").pack(fill="x")
         save = tk.Frame(body, bg=BG)
@@ -2034,7 +2071,7 @@ class MarketView:
         self.tab = "search"
         wrap = panel.text_width
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Market search", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Market search", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         tk.Label(body, text=f"Like the Market in game · {self.app.league}", bg=BG, fg=DIM, font=FONT_S,
                  anchor="w").pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -2167,7 +2204,7 @@ class MarketView:
         self.link_entry.bind("<Return>", lambda e: (self._load_link(), "break")[1])
         small_button(line, "Load", self._load_link, side=None).pack(side="left", padx=(6, 0))
 
-        tk.Label(tab, text="Stat Filters", bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(10, 2))
+        tk.Label(tab, text="Stat Filters", bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(10, 2))
         self.groups_box = tk.Frame(tab, bg=BG)
         self.groups_box.pack(fill="x")
         bar = tk.Frame(tab, bg=BG)
@@ -2497,7 +2534,7 @@ class MarketView:
             gid = group["id"]
             if gid == "status_filters":
                 continue
-            head = tk.Label(box, text="", bg=PANEL, fg=ACCENT, font=FONT_S, anchor="w", padx=6, pady=3,
+            head = tk.Label(box, text="", bg=PANEL, fg=ACCENT, font=FONT_H, anchor="w", padx=6, pady=3,
                             cursor="hand2")
             head.pack(fill="x", pady=(4, 0))
             head.bind("<ButtonRelease-1>", lambda e, g=gid: self._toggle_section(g))
@@ -2839,7 +2876,7 @@ class AboutView:
         self.panel, self.app = panel, panel.app
         wrap = panel.text_width - round(20 * self.app.scale)
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Nekoro PoE2 Helper", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Nekoro PoE2 Helper", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         tk.Label(body, text=f"Version {__version__} · free, no ads", bg=BG, fg=DIM, font=FONT_S,
                  anchor="w").pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -2859,7 +2896,7 @@ class AboutView:
             color = row_color(i)
             box = tk.Frame(body, bg=color, padx=8, pady=6)
             box.pack(fill="x", pady=(10 if i == 0 else 0, 0))
-            tk.Label(box, text=title, bg=color, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(0, 2))
+            tk.Label(box, text=title, bg=color, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(0, 2))
             tk.Label(box, text=text, bg=color, fg=FG, font=FONT_S, anchor="w", justify="left",
                      wraplength=wrap).pack(fill="x")
             bar = tk.Frame(box, bg=color)
@@ -2885,13 +2922,13 @@ class SettingsView:
         self.rows_in_section = 0
         cfg = self.app.config
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Settings", bg=BG, fg=ACCENT, font=FONT_B, anchor="w").pack(fill="x")
+        tk.Label(body, text="Settings", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         tk.Label(body, text="Changes are saved at once.", bg=BG, fg=DIM, font=FONT_S, anchor="w").pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
         self.help_anchor.pack(fill="x")
         self.help = tk.Label(body, text=SETTINGS_HELP, bg=PANEL, fg=FG, font=FONT_S, justify="left", padx=8, pady=6)
 
-        self._section(body, "Keys")
+        self._section(body, "keys", "Keys", "Price check keys, own key for the panel")
         line = self._line(body)
         tk.Label(line, text="Price check after the game's copy key", bg=line.color, fg=FG, font=FONT_S,
                  anchor="w").grid(row=0, column=0, sticky="w")
@@ -2922,15 +2959,24 @@ class SettingsView:
         self.key_note.grid(row=1, column=0, columnspan=2, sticky="w")
         self._show_key()
 
-        self._section(body, "Discord status")
+        self._section(body, "discord", "Discord status", "On or off, Steam, location, names, link buttons")
         self.discord_on = self._check(body, 'Show "Playing Path of Exile 2" on Discord', "discord_enabled")
+        self._check(body, "Use Steam for exact info", "discord_use_steam")
+        line = self.last_line
+        tk.Label(line, text="Steam shows your friends the character you play. With this on, the program reads that "
+                            "from your public Steam profile, so Discord shows that character, its level and area, "
+                            "and the league on its picture. Only when the game runs from Steam and your profile's "
+                            "game details are public; otherwise the game's log is used as before.",
+                 bg=line.color, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=panel.text_width - round(12 * self.app.scale)).grid(row=1, column=0, columnspan=2,
+                                                                                sticky="w")
         line = self._line(body)
         tk.Label(line, text="Character", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
                                                                                           sticky="w")
         self.character = tk.Label(line, text="", bg=line.color, fg=FG, font=FONT_S, anchor="w")
         self.character.grid(row=0, column=1, sticky="w", pady=1)
-        tk.Label(line, text="Changes when another of your characters levels up or dies.",
-                 bg=line.color, fg=DIM, font=FONT_S, anchor="w").grid(row=1, column=0, columnspan=2, sticky="w")
+        self.character_note = tk.Label(line, text=self.CHARACTER_LOG, bg=line.color, fg=DIM, font=FONT_S, anchor="w")
+        self.character_note.grid(row=1, column=0, columnspan=2, sticky="w")
         self._check(body, "Show the location", "discord_show_area")
         self._check(body, "Show the character name", "discord_show_name")
         line = self._line(body)
@@ -2939,6 +2985,20 @@ class SettingsView:
                        command=lambda: self.app.set_config("discord_show_account", show_account.get())).grid(
             row=0, column=0, sticky="w")
         self._entry(line, None, "discord_account", width=24, kind=str)
+        line = self._line(body)
+        tk.Label(line, text="Order of the names", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(
+            row=0, column=0, sticky="w")
+        order = tk.StringVar()
+        menu = tk.OptionMenu(line, order, "")
+        style_menu(menu)
+        menu.grid(row=0, column=1, sticky="w", pady=1)
+        self._fill(menu, order, [(label, value) for value, label in NAME_ORDERS],
+                   self.app.config.get("discord_name_order", "account"),
+                   lambda v: self.app.set_config("discord_name_order", v))
+        tk.Label(line, text="Both names go after the area: a line too long for Discord's small card loses them first.",
+                 bg=line.color, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=panel.text_width - round(12 * self.app.scale)).grid(row=1, column=0, columnspan=2,
+                                                                                sticky="w")
         self._check(body, "Show link buttons under the status", "discord_buttons")
         for i in (1, 2):
             self._entry(self._line(body), f"Button {i} text", f"discord_button{i}_text", width=28, kind=str)
@@ -2948,7 +3008,7 @@ class SettingsView:
                                        justify="left", wraplength=panel.text_width - round(12 * self.app.scale))
         self.discord_status.grid(row=0, column=0, columnspan=2, sticky="w")
 
-        self._section(body, "Appearance")
+        self._section(body, "look", "Appearance", "Window colour, stripes, text size, panel size")
         line = self._line(body)
         tk.Label(line, text="Window colour", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
                                                                                               sticky="w")
@@ -2973,49 +3033,109 @@ class SettingsView:
                        command=lambda: self.app.set_look("stripes", stripes.get())).grid(row=0, column=0,
                                                                                          columnspan=2, sticky="w")
         line = self._line(body)
+        tk.Label(line, text="Text size", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
+                                                                                          sticky="w")
+        size = tk.StringVar()
+        menu = tk.OptionMenu(line, size, "")
+        style_menu(menu)
+        menu.grid(row=0, column=1, sticky="w", pady=1)
+        self._fill(menu, size, [(label, value) for value, label in TEXT_SIZES], cfg.get("text_size", 0),
+                   lambda v: self.app.set_look("text_size", v))
+        line = self._line(body)
         tk.Label(line, text="Panel size: drag any edge or corner", bg=line.color, fg=FG, font=FONT_S,
                  anchor="w").grid(row=0, column=0, sticky="w")
         small_button(line, "Default size", self._default_size, side=None).grid(row=0, column=1, sticky="e")
         line.columnconfigure(1, weight=1)
 
-        self._section(body, "Price check")
+        self._section(body, "price", "Price check", "League, search pace, mod rolls, panel distance and closing")
         line = self._line(body)
         tk.Label(line, text="League", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0, sticky="w")
         self.league = tk.StringVar()
         self.league_menu = tk.OptionMenu(line, self.league, "")
         style_menu(self.league_menu)
         self.league_menu.grid(row=0, column=1, sticky="w", pady=1)
+        line = self._line(body)
+        tk.Label(line, text="Search pace", bg=line.color, fg=FG, font=FONT_S, anchor="w").grid(row=0, column=0,
+                                                                                            sticky="w")
+        pace = tk.StringVar()
+        menu = tk.OptionMenu(line, pace, "")
+        style_menu(menu)
+        menu.grid(row=0, column=1, sticky="w", pady=1)
+        self._fill(menu, pace, [(label, value) for value, label in SEARCH_PACES], LIMITER.pace, self._set_pace)
+        tk.Label(line, text=SEARCH_PACE_NOTE, bg=line.color, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=panel.text_width - round(12 * self.app.scale)).grid(row=1, column=0, columnspan=2,
+                                                                                sticky="w")
         self._entry(self._line(body), "Rare mods: search from % of the roll", "min_roll_percent", kind=int, low=1,
                     high=100)
         self._entry(self._line(body), '"Not worth listing" below (ex)', "min_worth_ex", kind=float, low=0)
         self._entry(self._line(body), "Panel distance from the cursor (px)", "popup_offset_px", kind=int, low=0,
                     high=2000)
         self._check(body, "Close the panel when the mouse leaves it", "close_on_mouse_leave")
+        line = self.last_line
+        cfg = self.app.config
+        tk.Label(line, text=f"After the mouse was over the panel: when it stays over {cfg['leave_margin_px']} px "
+                            f"outside it for {cfg['leave_delay_s']:g} s. If it never came over the panel: when it "
+                            f"is {cfg['far_away_px']} px from where the panel opened (not in the first "
+                            f"{cfg['min_open_s']:g} s).",
+                 bg=line.color, fg=DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=panel.text_width - round(12 * self.app.scale)).grid(row=1, column=0, columnspan=2,
+                                                                                sticky="w")
 
-        self._section(body, "Program")
+        self._section(body, "program", "Program", "Start with Windows, logs folder")
         self.autostart = tk.BooleanVar(value=os.path.exists(STARTUP_LINK))
         line = self._line(body)
         tk.Checkbutton(line, text="Start with Windows", variable=self.autostart, command=self._autostart,
                        **check_style(line.color)).grid(row=0, column=0, columnspan=2, sticky="w")
-        bar = tk.Frame(body, bg=BG)
+        bar = tk.Frame(self.section_body, bg=BG)
         bar.pack(fill="x", pady=(6, 0))
         small_button(bar, "Open logs folder", lambda: os.startfile(self.app.logs_dir))
         self.refresh()
         self._tick()
 
     # building blocks ---------------------------------------------------------
-    def _section(self, body, text):
-        tk.Label(body, text=text, bg=BG, fg=ACCENT, font=FONT_S, anchor="w").pack(fill="x", pady=(10, 2))
+    def _section(self, body, key, text, summary):
+        """A category: its name and a few words on what is inside; a click shows or hides its settings (all
+        hidden at first, so the page is short; the ones opened stay open while the program runs)."""
+        head = tk.Frame(body, bg=PANEL, padx=8, pady=4, cursor="hand2")
+        head.pack(fill="x", pady=(8, 0))
+        title = tk.Label(head, text="", bg=PANEL, fg=ACCENT, font=FONT_H, anchor="w", cursor="hand2")
+        title.pack(fill="x")
+        words = tk.Label(head, text=summary, bg=PANEL, fg=DIM, font=FONT_S, anchor="w", cursor="hand2")
+        words.pack(fill="x")
+        inside = tk.Frame(body, bg=BG)
+
+        def show():
+            opened = key in self.app.settings_open
+            title.config(text=f"{'▾' if opened else '▸'}  {text}")
+            if opened:
+                inside.pack(fill="x", after=head)
+            else:
+                inside.pack_forget()
+
+        def toggle(event=None):
+            self.app.settings_open ^= {key}
+            show()
+            self.panel.area._update()
+
+        for widget in (head, title, words):
+            widget.bind("<ButtonRelease-1>", toggle)
+            widget.bind("<Enter>", lambda e: [w.config(bg=TOOL_HOVER) for w in (head, title, words)])
+            widget.bind("<Leave>", lambda e: [w.config(bg=PANEL) for w in (head, title, words)])
+        show()
+        self.section_body = inside
         self.rows_in_section = 0
 
     def _line(self, body):
         """One setting: a full-width stripe with the label in column 0 and the field in column 1."""
         color = row_color(self.rows_in_section)
         self.rows_in_section += 1
-        line = tk.Frame(body, bg=color, padx=4, pady=2)
+        line = tk.Frame(self.section_body, bg=color, padx=4, pady=2)
         line.pack(fill="x")
-        line.columnconfigure(0, minsize=round(214 * self.app.scale))
+        step = FONT_S[1] - 9  # text size: names get longer, so does their column (pad: a gap before the field)
+        line.columnconfigure(0, minsize=round((214 + 22 * step) * self.app.scale), pad=round(8 * self.app.scale))
+        line.columnconfigure(1, weight=1)  # a long note spanning both columns widens the field column, not the names
         line.color = color
+        self.last_line = line
         return line
 
     def _check(self, body, text, key):
@@ -3070,9 +3190,13 @@ class SettingsView:
         """Character and league lists may have changed since the view was built."""
         cfg = self.app.config
         chars, current = self.app.presence.characters()
-        if current:
+        steam = self.app.presence.steam.last if cfg.get("discord_use_steam") else None
+        self.character_note.config(text=self.CHARACTER_STEAM if steam else self.CHARACTER_LOG)
+        if steam:
+            self.character.config(text=f"Level {steam['level']} {steam['class']}  (from Steam)", fg=FG)
+        elif current:
             info = chars[current]
-            self.character.config(text=f"{info['class']} · Level {info['level']}  ({current})", fg=FG)
+            self.character.config(text=f"Level {info['level']} {info['class']}  ({current})", fg=FG)
         else:
             self.character.config(text="none yet: shown after a level-up or death", fg=DIM)
         leagues = [("auto: " + (self.app.league or "current league"), "auto")]
@@ -3089,6 +3213,13 @@ class SettingsView:
                 self.panel.give_back_focus()
             menu.add_command(label=label, command=pick)
         var.set(next((label for label, value in options if value == current), options[0][0]))
+
+    def _set_pace(self, value):
+        LIMITER.pace = value
+        self.app.set_config("search_pace", value)
+
+    CHARACTER_LOG = "Changes when another of your characters levels up or dies."
+    CHARACTER_STEAM = "The character you play now, as Steam shows it."
 
     def _tick(self):
         if not self.frame.winfo_exists():
@@ -3187,9 +3318,23 @@ def set_autostart(on):
         if os.path.exists(STARTUP_LINK):
             os.remove(STARTUP_LINK)
         return
-    if not os.path.exists(START_MENU_LINK):
-        raise OSError("the Start menu shortcut is missing")
-    shutil.copyfile(START_MENU_LINK, STARTUP_LINK)
+    if os.path.exists(START_MENU_LINK):  # made by Install.cmd
+        shutil.copyfile(START_MENU_LINK, STARTUP_LINK)
+        return
+    # run from source or the Start menu shortcut was removed: make the shortcut here, like Install.cmd does
+    program = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    env = dict(os.environ, NEKORO_LINK=STARTUP_LINK, NEKORO_PY=pythonw, NEKORO_DIR=program,
+               NEKORO_PYW=os.path.join(program, "Nekoro PoE2 Helper.pyw"),
+               NEKORO_ICON=os.path.join(program, "assets", "icon.ico"))
+    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:NEKORO_LINK); "
+              "$s.TargetPath = $env:NEKORO_PY; $s.Arguments = '\"' + $env:NEKORO_PYW + '\"'; "
+              "$s.WorkingDirectory = $env:NEKORO_DIR; $s.IconLocation = $env:NEKORO_ICON; "
+              "$s.Description = 'Nekoro PoE2 Helper'; $s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", script], env=env, check=True, timeout=30,
+                   creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True)
+    if not os.path.exists(STARTUP_LINK):
+        raise OSError("the shortcut could not be made")
 
 
 def known_leagues(cache_dir):

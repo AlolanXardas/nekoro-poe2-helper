@@ -102,12 +102,16 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
   under a name (also one you typed or found on a website) and copy it again with one click.
 - **Discord status** (off by default, turn it on in Settings). Shows *Playing Path of Exile 2*, your
   class or ascendancy with its picture, level, and area (act, map, hideout). Your character name and
-  your account name (so friends can add you) are shown only if you turn them on in Settings.
+  your account name (so friends can add you) are shown only if you turn them on in Settings, after
+  the area, in the order you choose (Discord's small card cuts long lines, so they go last).
   The game's log does not say which character is logged in, so it shows your character that last
-  levelled up or died. Two link buttons under the status (this program and its Discord) can be changed
+  levelled up or died. If you play from Steam, tick *Use Steam for exact info* (off by default): the
+  program then reads what Steam shows your friends (league, level, class, area) from your public Steam
+  profile, so the right character is shown; your profile's game details must be public. Without Steam
+  nothing changes. Two link buttons under the status (this program and its Discord) can be changed
   or turned off in Settings.
-- **Settings.** Keys (which of the game's copy keys checks prices, your own key to open and close the
-  panel), league (automatic: when a new league starts, the program moves to it by itself), roll and
+- **Settings.** In categories you open with a click: keys (which of the game's copy keys checks prices, your own key to open and close the
+  panel), search pace (Safe or Fast, see below), text size, league (automatic: when a new league starts, the program moves to it by itself), roll and
   price thresholds, where the panel opens, Start with Windows, and the above.
 - **Window colour.** Any colour: type its hex code or pick it (purple by default; very light colours are
   darkened so the text stays readable), with rows in lighter and darker stripes (the stripes can be
@@ -124,11 +128,14 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
   unchanged.
 - Trade searches stay well under the trade site's limits. The site also pauses searches for 10 minutes
   well below the limits it states, so the program keeps its own, stricter pace: at most 10 searches in
-  5 minutes (6 in a minute). It counts searches from your browser on the same connection and from before
-  a restart, waits and shows how long, then searches the item by itself. Buying is done by you, on the
+  5 minutes (8 in a minute). It counts searches from your browser on the same connection and from before
+  a restart, waits and shows how long, then searches the item by itself. If you prefer more searches,
+  set *Search pace* to *Fast* in Settings: it then uses the limits the site states, like other price
+  checkers, and the site will now and then pause all searches for 10 minutes. Buying is done by you, on the
   trade site or in game.
 - It connects only to: the official trade site (pathofexile.com), poe.ninja (currency prices) and,
-  for the Discord status, the Discord app on your computer and discord.com (the list of class pictures).
+  for the Discord status, the Discord app on your computer and discord.com (the list of class pictures);
+  with *Use Steam for exact info* on, also your public Steam profile on steamcommunity.com.
   It collects and sends no data about you.
 
 ## Files it makes
@@ -143,7 +150,8 @@ Python 3.14 with tkinter, no other packages.
 
 - Run from source: `pythonw "Nekoro PoE2 Helper.pyw"`
 - Offline tests: `python tests/test_parser.py`, `python tests/test_regex.py`, `python tests/test_limiter.py`,
-  `python tests/test_mod_query.py`, `python tests/test_market.py`, `python tests/test_watch.py`
+  `python tests/test_mod_query.py`, `python tests/test_market.py`, `python tests/test_watch.py`,
+  `python tests/test_steam.py`
 - Build the zip: `python tools/build_release.py` (downloads the embeddable Python of the same version)
 
 ## License

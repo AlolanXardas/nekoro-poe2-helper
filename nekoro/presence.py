@@ -3,6 +3,8 @@
 Only reads that log and talks to the local Discord app through its named pipe; nothing touches the game.
 Discord shows class or ascendancy, level and location; the character and account names only when the user turns
 them on. Uses the Discord application "Path of Exile 2" made for this program (it holds the class pictures).
+With "Use Steam for exact info" on (off by default), what Steam shows friends (steam.py) names the character
+really played; the log is used whenever Steam gives nothing.
 """
 import ctypes
 import json
@@ -15,6 +17,7 @@ import time
 import uuid
 
 from .net import request_json
+from .steam import SteamStatus
 
 log = logging.getLogger("nekoro")
 user32 = ctypes.windll.user32
@@ -200,31 +203,65 @@ class GameLog:
             return self.last
         return max(chars, key=lambda n: chars[n].get("seen", 0)) if chars else None
 
-    def activity(self, show_area, show_name=False):
-        """(details, state, class) for Discord: class or ascendancy and level; the character name only when
-        the user turned that on."""
+    def activity(self, show_area):
+        """(details, state, class, character name) for Discord: "Level 42 Blood Mage" (what matters most first:
+        Discord's small card shows only about 30 characters of a line)."""
         chars = self.own()
         name = self.current()
         details, cls = "In game", None
         if name:
             info = chars[name]
             cls = info["class"]
-            details = f"{cls} · Level {info['level']}"
-            if show_name:
-                details = f"{name} · {details}"
+            details = f"Level {info['level']} {cls}"
+        return details, self._state() if show_area else None, cls, name
+
+    def _state(self):
+        if not self.area:
+            return None
+        code = self.area_code
+        act = ACT_RE.match(code)
+        if code.lower().startswith("hideout"):
+            return "In the hideout"
+        if act:
+            return f"Act {act.group(1)} · {self.area}"
+        if not self.in_town() and self.area_level and self.area_level >= 65:
+            return f"{self.area} · area level {self.area_level}"
+        return self.area
+
+    def steam_activity(self, info, show_area):
+        """(details, state, class, character name) from what Steam shows (steam.parse): "Level 93 Disciple of
+        Varashta" (the league goes on the picture's hover text, see steam_hover). The log adds the act or area level when its last area
+        is the same one, and the name when exactly one own character has that class and level."""
+        cls, level = info["class"], info["level"]
+        details = steam_details(info)
+        names = [n for n, i in self.own().items() if i.get("class") == cls and i.get("level") == level]
         state = None
-        if show_area and self.area:
-            code = self.area_code
-            act = ACT_RE.match(code)
-            if code.lower().startswith("hideout"):
-                state = "In the hideout"
-            elif act:
-                state = f"Act {act.group(1)} · {self.area}"
-            elif not self.in_town() and self.area_level and self.area_level >= 65:
-                state = f"{self.area} · area level {self.area_level}"
-            else:
-                state = self.area
-        return details, state, cls
+        if show_area:
+            area = info.get("area")
+            state = self._state() if not area or area == self.area else area
+        return details, state, cls, names[0] if len(names) == 1 else None
+
+
+def steam_details(info):
+    return f"Level {info['level']} {info['class']}"
+
+
+def steam_hover(info):
+    return f"{info['league']}: Level {info['level']} {info['class']}"  # as Steam writes it
+
+
+def add_names(state, config, character):
+    """The account name (typed in by the user) and the character name go after the area (they matter less than
+    level, class and area, so a cut-off line loses them first), each only when turned on, in the order chosen in
+    Settings (discord_name_order: "account" first by default, or "character")."""
+    account = str(config.get("discord_account") or "").strip()
+    if account == "AccountName#Tag" or not config.get("discord_show_account"):
+        account = ""  # typed in by the user so friends can add them (the log does not have it)
+    character = character if config.get("discord_show_name") else None
+    names = [account, character]
+    if config.get("discord_name_order") == "character":
+        names.reverse()
+    return " · ".join(part for part in [state, *names] if part) or None
 
 
 class DiscordIpc:
@@ -299,6 +336,7 @@ class Presence:
         self.log_lock = threading.Lock()  # the settings view and the status thread both read the game log
         self.pictures = None  # names of the pictures in the Discord application (None = not loaded)
         self._pictures_for = (None, 0.0)  # (application id, time loaded)
+        self.steam = SteamStatus()  # used only when the user turned on discord_use_steam
         self.wake = threading.Event()
         self.stopped = False
         threading.Thread(target=self._run, daemon=True, name="presence").start()
@@ -394,15 +432,27 @@ class Presence:
                     shown = None
                     if not running:
                         started = None
+                        self.steam.reset()  # the next game start reads Steam at once
                     self.status = ("off" if not enabled else "waiting for the game")
                     continue
+                show_area = self.config.get("discord_show_area", True)
+                info = None
+                if self.config.get("discord_use_steam"):
+                    info = self.steam.info()
+                else:
+                    self.steam.reset()
                 with self.log_lock:
                     game_log = self._game_log()
-                    if game_log is None:
+                    if game_log is None and info is None:
                         self.status = "Path of Exile 2 was not found on this computer"
                         continue
-                    details, state, cls = game_log.activity(self.config.get("discord_show_area", True),
-                                                            self.config.get("discord_show_name", False))
+                    if info and game_log is None:
+                        details, cls, name = steam_details(info), info["class"], None
+                        state = info["area"] if show_area else None
+                    elif info:
+                        details, state, cls, name = game_log.steam_activity(info, show_area)
+                    else:
+                        details, state, cls, name = game_log.activity(show_area)
                 started = started or int(time.time())
                 if ipc and ipc.client_id != client_id:
                     ipc.close()
@@ -414,12 +464,8 @@ class Presence:
                         ipc = None
                         continue
                     shown = None
-                account = str(self.config.get("discord_account") or "").strip()
-                if account == "AccountName#Tag" or not self.config.get("discord_show_account"):
-                    account = ""  # typed in by the user so friends can add them (the log does not have it)
-                if account:
-                    state = f"{state} · {account}" if state else account
-                assets = self._assets(client_id, details, cls)
+                state = add_names(state, self.config, name)
+                assets = self._assets(client_id, steam_hover(info) if info else details, cls)
                 links = buttons(self.config)
                 if (details, state, assets, str(links)) != shown:
                     activity = {"details": details[:128], "timestamps": {"start": started}}
@@ -433,6 +479,10 @@ class Presence:
                     shown = (details, state, assets, str(links))
                     log.info("Discord status: %s | %s | pictures %s", details, state, dict(assets))
                 self.status = f"showing: {details}" + (f" | {state}" if state else "")
+                if info:
+                    self.status += " (from Steam)"
+                elif self.config.get("discord_use_steam") and self.steam.note:
+                    self.status += f"\n{self.steam.note}; shown from the game's log instead."
             except Exception:
                 log.exception("Discord status failed")
                 self.status = "something went wrong, trying again"

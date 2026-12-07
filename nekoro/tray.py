@@ -39,6 +39,7 @@ kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 WM_APP_TRAY = 0x8001
 WM_CLIPBOARDUPDATE = 0x031D
 WM_QUIT = 0x0012
+WM_CLOSE = 0x0010
 WM_LBUTTONUP, WM_RBUTTONUP = 0x0202, 0x0205
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 1, 2, 4
@@ -69,10 +70,11 @@ class NOTIFYICONDATAW(ctypes.Structure):
 class TrayIcon:
     """menu: list of (label, callback); callback None = greyed text, label None = separator."""
 
-    def __init__(self, icon_path, tooltip, menu, on_click, on_clipboard):
+    def __init__(self, icon_path, tooltip, menu, on_click, on_clipboard, on_quit=None):
         self.menu = menu
         self.on_click = on_click
         self.on_clipboard = on_clipboard
+        self.on_quit = on_quit
         self.icon_path, self.tooltip = icon_path, tooltip
         self.hwnd = None
         self.listening = False
@@ -154,6 +156,10 @@ class TrayIcon:
             return 0
         if msg == WM_CLIPBOARDUPDATE:
             self.on_clipboard()
+            return 0
+        if msg == WM_CLOSE:  # tools/restart.py asks the running program to quit (same as Quit in the menu)
+            if self.on_quit:
+                self.on_quit()
             return 0
         if msg == self.taskbar_created:  # Explorer restarted
             shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.data))

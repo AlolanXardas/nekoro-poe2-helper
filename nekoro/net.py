@@ -22,9 +22,13 @@ CAREFUL_S = 600
 # answered at once (2026-11-26: the 14th search in 300 s, 2026-12-05: the 16th in 113 s, both with 13-15
 # searches in the last 300 s). So the program keeps its own, stricter caps: (max requests, seconds).
 # They count the site's own numbers too (the browser on this IP), and requests from before a restart.
-SAFE_RULES = {"search": [(3, 10), (6, 60), (10, 300)]}
+SAFE_RULES = {"search": [(3, 10), (8, 60), (10, 300)]}
 CAREFUL_SAFE_RULES = {"search": [(2, 10), (4, 60), (6, 300)]}  # for CAREFUL_S after a block
 KEEP_SENT_S = 900  # request times kept in the state file
+# Search pace (Settings > Price check): "safe" adds SAFE_RULES; "fast" uses the stated limits less FAST_RESERVE, like
+# other price checkers (which the site did pause for 10 minutes now and then). After a block both use the careful caps.
+PACES = ("safe", "fast")
+FAST_RESERVE = 1  # left for the browser on the same IP
 
 
 class RateLimitError(Exception):
@@ -53,6 +57,7 @@ class RateLimiter:
         self.sent_file = None
         self.seen_rules = {}  # key -> last logged limit headers
         self.on_wait = None  # on_wait(seconds) is called from the waiting thread while a request waits
+        self.pace = "safe"  # set from config search_pace
 
     def load(self, path, sent_path=None):
         """Remembers a trade site block and the last requests across restarts, so a restart does not send more."""
@@ -91,22 +96,31 @@ class RateLimiter:
         for max_hits, period in self.rules.get(key, []):
             if period > 600:  # long windows (hours): the count includes old requests, keep the old small reserve
                 allowed = max(1, max_hits - 2)
+            elif careful:
+                allowed = max(1, int(max_hits * CAREFUL_SHARE))
+            elif self.pace == "fast":
+                allowed = max(1, max_hits - FAST_RESERVE)
             else:
-                allowed = max(1, int(max_hits * (CAREFUL_SHARE if careful else SHARE)))
+                allowed = max(1, int(max_hits * SHARE))
             caps[period] = (allowed, False)
-        for allowed, period in (CAREFUL_SAFE_RULES if careful else SAFE_RULES).get(key, []):
+        own_rules = CAREFUL_SAFE_RULES if careful else ({} if self.pace == "fast" else SAFE_RULES)
+        for allowed, period in own_rules.get(key, []):
             if period not in caps or allowed < caps[period][0]:
                 caps[period] = (allowed, True)
         return [(allowed, period, own) for period, (allowed, own) in sorted(caps.items())]
 
-    def _used(self, key, period, sent, now):
-        """Requests in the last period seconds: own ones, or the site's count (all programs on this IP) if higher."""
+    def _times(self, key, period, sent, now):
+        """Times of the requests in the last period seconds, oldest first: the program's own, plus the ones the
+        site counted that the program did not send (the browser on this IP). Those are put at the time of the
+        site's answer (the latest they can be), so each leaves the window by itself, not all at once at the end."""
         inside = [t for t in sent if now - t < period]
-        used = len(inside)
         state = self.state.get(key)
         if state and now - state[1] < period and period in state[2]:
-            used = max(used, state[0][state[2].index(period)] + sum(1 for t in sent if t > state[1]))
-        return used, inside
+            counted = state[0][state[2].index(period)]
+            known = sum(1 for t in sent if state[1] - period < t <= state[1])
+            if counted > known:
+                inside = sorted(inside + [state[1]] * (counted - known))
+        return inside
 
     def wait_time(self, key):
         """Seconds until a request may go out now (0: at once); the block, if any, included."""
@@ -119,12 +133,10 @@ class RateLimiter:
     def _wait(self, key, sent, now):
         wait, own = 0.0, False
         for allowed, period, rule_own in self._caps(key, now):
-            used, inside = self._used(key, period, sent, now)
-            if used >= allowed:
-                # the oldest request that must leave the window before one more fits
-                k = used - allowed
-                oldest = inside[k] if k < len(inside) else (inside[-1] if inside else now)
-                this = max(oldest + period - now, 1.0)
+            inside = self._times(key, period, sent, now)
+            if len(inside) >= allowed:
+                # the request that must leave the window before one more fits
+                this = max(inside[len(inside) - allowed] + period - now, 1.0)
                 if this > wait:
                     wait, own = this, rule_own
         return wait, own
@@ -137,7 +149,7 @@ class RateLimiter:
             if now < self.blocked_until:
                 return False
             sent = [t for t in self.sent.get(key, []) if now - t < 21600]
-            return all(self._used(key, period, sent, now)[0] < allowed // 2 for allowed, period, _ in
+            return all(len(self._times(key, period, sent, now)) < allowed // 2 for allowed, period, _ in
                        self._caps(key, now))
 
     def note(self, key):

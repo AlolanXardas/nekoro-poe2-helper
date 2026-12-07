@@ -79,6 +79,39 @@ def main():
         other.after("search", {"X-Rate-Limit-Ip": STATED, "X-Rate-Limit-Ip-State": "1:10:0,4:60:0,10:300:0,10:21600:0"})
         assert other.wait_time("search") > 0, "10 searches in 300 s by the browser: the program must wait"
         print("  the browser's searches on this IP are counted: OK")
+
+        # 2026-12-06 07:20-07:25: the site's count (10 in 300 s at 07:20:39) was treated as staying whole until
+        # 07:25:39, so the program waited for its own searches one by one (5, 7, 7 s) and then asked for 300 s.
+        clock.now += 3600
+        bug = net.RateLimiter()
+        start = clock.now
+        for t, state in [(0, "2:10:0,2:60:0,2:300:0"), (5, "3:10:0,4:60:0,4:300:0"), (16, "2:10:0,6:60:0,6:300:0"),
+                         (76, "1:10:0,1:60:0,7:300:0"), (85, "1:10:0,2:60:0,8:300:0"),
+                         (93, "2:10:0,3:60:0,9:300:0"), (100, "1:10:0,4:60:0,10:300:0")]:
+            clock.now = start + t
+            bug.before("search")
+            bug.after("search", {"X-Rate-Limit-Ip": STATED, "X-Rate-Limit-Ip-State": state + ",20:21600:0"})
+        for t in (320, 380):  # 07:24:19 and 07:25:19: 4 or 3 own searches + 3 the site counted besides them
+            clock.now = start + t
+            wait = bug.wait_time("search")
+            assert wait == 0, f"at {t} s the search waited {wait:.0f} s"
+        clock.now = start + 100.5  # right after the 10th: a full 300 s window, the wait ends with its oldest search
+        assert 0 < bug.wait_time("search") < 300, bug.wait_time("search")
+        print("  the site's count leaves the window search by search, no 300 s wait: OK")
+
+        # Fast pace: the stated limits less one, no own caps
+        fast = net.RateLimiter()
+        fast.pace = "fast"
+        fast.after("search", {"X-Rate-Limit-Ip": STATED})
+        clock.now += 3600
+        times = []
+        for _ in range(14):
+            fast.before("search")
+            times.append(clock.now)
+            clock.now += 0.1
+        check_caps([t - times[0] for t in times], [(4, 10), (14, 60), (29, 300)])
+        assert times[-1] - times[0] < 40, f"fast: 14 searches took {times[-1] - times[0]:.0f} s"
+        print(f"  fast pace: 14 searches in {times[-1] - times[0]:.0f} s: OK")
     print("OK")
 
 
