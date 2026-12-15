@@ -32,7 +32,7 @@ WH_KEYBOARD_LL = 13
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 WM_QUIT = 0x0012
 VK_C, VK_ESCAPE = 0x43, 0x1B
-VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
+VK_SHIFT, VK_CONTROL, VK_MENU, VK_RMENU = 0x10, 0x11, 0x12, 0xA5
 # Shift, Ctrl, Alt and Windows keys on both sides: never a key on their own
 MODIFIER_KEYS = {0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C}
 LLKHF_EXTENDED, LLKHF_INJECTED = 0x01, 0x10
@@ -77,7 +77,7 @@ def combo_text(key):
 
 
 class CopyKeyWatcher:
-    """on_copy(game_hwnd, clipboard_sequence_number, alt) once per press of C with Ctrl held, game in front;
+    """on_copy(game_hwnd, clipboard_sequence_number, alt, right_alt) once per press of C with Ctrl held, game in front;
     on_open(front_hwnd) once per press of the panel key (open_key) anywhere;
     capture(callback): the next key pressed with its modifiers goes to callback(key dict or None for Esc)."""
 
@@ -145,7 +145,7 @@ class CopyKeyWatcher:
         if vk == VK_C and ctrl:
             hwnd = user32.GetForegroundWindow()
             if is_game(hwnd):
-                self.on_copy(hwnd, user32.GetClipboardSequenceNumber(), _held(VK_MENU))
+                self.on_copy(hwnd, user32.GetClipboardSequenceNumber(), _held(VK_MENU), _held(VK_RMENU))
             return
         key = self.open_key
         if (key and self.on_open and vk == key.get("vk") and ctrl == bool(key.get("ctrl"))

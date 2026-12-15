@@ -1,0 +1,24 @@
+Item Class: Body Armours
+Rarity: Rare
+Viper Ward
+Utzaal Cuirass
+--------
+Armour: 1356 (augmented)
+--------
+Requires: Level 75 (unmet), 121 Str
+--------
+Item Level: 80
+--------
+{ Implicit Modifier }
+32(30-40)% increased Stun Threshold
+--------
+{ Prefix Modifier "Crocodile's" (Tier: 1) — Life, Armour }
+39(39-42)% increased Armour
++48(42-49) to maximum Life
+{ Prefix Modifier "Shelled" (Tier: 2) — Armour }
++74(58-75) to Armour
+36(33-38)% increased Armour
+{ Prefix Modifier "Enveloped" (Tier: 4) — Armour }
++205(191-221) to Armour
+{ Suffix Modifier "of the Maelstrom" (Tier: 3) — Elemental, Lightning, Resistance }
++34(31-35)% to Lightning Resistance

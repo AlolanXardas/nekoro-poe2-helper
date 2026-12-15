@@ -1,0 +1,24 @@
+Item Class: Waystones
+Rarity: Rare
+Barren Order
+Waystone (Tier 15)
+--------
+Monster Level: 79
+Revives Available: 2 (augmented)
+Item Rarity: +26% (augmented)
+Pack Size: +9% (augmented)
+Monster Rarity: +18% (augmented)
+Waystone Drop Chance: +60% (augmented)
+--------
+Item Level: 81
+--------
+{ Prefix Modifier "Fleeting" (Tier: 1) }
+Monsters have 12(10-15)% increased Attack, Cast and Movement Speed
+{ Suffix Modifier "of Sleet" (Tier: 1) }
+Area has patches of Chilled Ground
+{ Suffix Modifier "of the Prism" (Tier: 1) }
++32(30-34)% Monster Elemental Resistances
+{ Suffix Modifier "of Obstruction" (Tier: 1) }
+Monsters take 28(26-30)% reduced Extra Damage from Critical Hits
+--------
+Can be used in a Map Device, allowing you to enter a Map. Waystones can only be used once.

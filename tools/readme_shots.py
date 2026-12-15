@@ -153,6 +153,8 @@ def start():
         (lambda: shot("regex"), 300),
         (search, 3000),
         (lambda: shot("search"), 300),
+        (lambda: app.panel._tool("loot"), 3000),
+        (lambda: shot("loot_filter"), 300),
         (lambda: (app.settings_open.update({"keys", "discord"}), app.panel.show_tool("settings")), 800),
         (lambda: shot("settings"), 300),
         (lambda: print("sellers renamed:", len(fake)), 50),

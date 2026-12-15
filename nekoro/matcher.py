@@ -1,13 +1,28 @@
 """Matches item modifier lines to trade site stat ids and picks default search filters."""
+import itertools
+import json
+import logging
 import math
+import os
 import re
 from dataclasses import dataclass
 
 NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
-SWAPS = [("reduced", "increased"), ("less", "more")]
+SWAPS = [("reduced", "increased"), ("less", "more"), ("increased", "reduced"), ("more", "less")]
+MAX_NUMBERS = 5  # lines with more numbers are not tried with some of them fixed
 FALLBACK_TO_EXPLICIT = ("fractured", "desecrated", "crafted", "corruption")
 KIND_GROUPS = {"corruption": "enchant"}  # trade site lists corruption enhancements as enchants
 EXPLICIT_KINDS = ("explicit", "fractured", "desecrated", "crafted")
+
+# Mods that hardly change a price: never checked by themselves (the user can check them).
+LOW_VALUE = {
+    "stat_1263695895",  # Light Radius
+    "stat_1368271171", "stat_3695891184",  # Mana / Life per enemy killed
+    "stat_3639275092",  # Attribute Requirements
+    "stat_986397080", "stat_1692879867", "stat_3301100256",  # Ignite, Bleeding, Poison duration on you
+    "stat_2160282525", "stat_1874553720", "stat_99927264",  # Freeze, Chill, Shock duration on you
+}
+TIERS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "mod_tiers.json")
 
 FIRE, COLD, LIGHTNING, ALL_ELE = "stat_3372524247", "stat_4220027924", "stat_1671376347", "stat_2901986750"
 PSEUDO_ELE = "pseudo.pseudo_total_elemental_resistance"
@@ -21,6 +36,7 @@ class Stat:
     kind: str = "explicit"
     affix: str = None
     tier: int = None
+    tiers: int = None  # how many tiers the mod has on this item class (None: not known)
     checked: bool = False
     min: float = None
     low: float = None  # roll range of value (advanced copy only)
@@ -35,11 +51,17 @@ class Stat:
         return min(1.0, max(0.0, (self.value - self.low) / (self.high - self.low)))
 
     @property
+    def strong(self):
+        """T1 to T3, and in the better half of the mod's tiers (T3 of 3 is its worst one)."""
+        return self.tier is not None and self.tier <= 3 and (not self.tiers or self.tier <= (self.tiers + 1) // 2)
+
+    @property
     def tag(self):
         if self.kind == "pseudo":
             return "Total"
-        if self.kind in ("implicit", "rune", "enchant", "corruption"):
-            return {"implicit": "Impl", "rune": "Rune", "enchant": "Ench", "corruption": "Corr"}[self.kind]
+        if self.kind in ("implicit", "rune", "enchant", "corruption", "skill"):
+            return {"implicit": "Impl", "rune": "Rune", "enchant": "Ench", "corruption": "Corr",
+                    "skill": "Skill"}[self.kind]
         letter = {"prefix": "P", "suffix": "S"}.get(self.affix, "")
         tier = f"T{self.tier}" if self.tier is not None else ""
         extra = {"fractured": " Frac", "desecrated": " Des", "crafted": " Craft"}.get(self.kind, "")
@@ -56,8 +78,33 @@ def to_template(line):
     return normalize(NUMBER_RE.sub("#", line))
 
 
+def partly_fixed(line):
+    """(template, value) with some numbers left as they are, for trade texts with fixed numbers in them
+    ("Gain # Rage ... if you have at least 200 Strength"); as few fixed numbers as possible first."""
+    found = list(NUMBER_RE.finditer(line))
+    if not 2 <= len(found) <= MAX_NUMBERS:
+        return
+    for fixed in range(1, len(found)):
+        for rolled in itertools.combinations(found, len(found) - fixed):
+            template = line
+            for m in reversed(rolled):
+                template = template[: m.start()] + "#" + template[m.end():]
+            yield normalize(template), float(rolled[0].group())
+
+
+def load_tiers(path=TIERS_FILE):
+    """{item class: {"prefix Hale": number of tiers}}, made by tools/update_mod_tiers.py."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as err:
+        logging.getLogger("nekoro").warning("Mod tiers not loaded: %s", err)
+        return {}
+
+
 class StatMatcher:
     def __init__(self, stats_json):
+        self.tiers = load_tiers()
         self.index = {}  # group -> {template: stat_id}
         self.text = {}  # stat_id -> trade text
         for group in stats_json["result"]:
@@ -74,6 +121,19 @@ class StatMatcher:
             return table[template + " (Local)"]
         return table.get(template)
 
+    def _lookup_signed(self, group, template, local):
+        """(stat id, 1), or (stat id, -1) when the trade site has the mod the other way round ("reduced" on the
+        item, "increased" there)."""
+        stat_id = self._lookup(group, template, local)
+        if stat_id:
+            return stat_id, 1
+        for word, replacement in SWAPS:
+            if re.search(rf"\b{word}\b", template):
+                stat_id = self._lookup(group, re.sub(rf"\b{word}\b", replacement, template), local)
+                if stat_id:
+                    return stat_id, -1
+        return None, 1
+
     def match_line(self, line, kind, local):
         """Returns (stat_id, value) or (None, None)."""
         numbers = [float(n) for n in NUMBER_RE.findall(line)]
@@ -87,15 +147,9 @@ class StatMatcher:
         groups = [group] + (["explicit"] if kind in FALLBACK_TO_EXPLICIT else [])
         for group in groups:
             template = to_template(line)
-            stat_id = self._lookup(group, template, local)
+            stat_id, sign = self._lookup_signed(group, template, local)
             if stat_id:
-                return stat_id, value
-            for word, replacement in SWAPS:
-                if re.search(rf"\b{word}\b", template):
-                    swapped = re.sub(rf"\b{word}\b", replacement, template)
-                    stat_id = self._lookup(group, swapped, local)
-                    if stat_id:
-                        return stat_id, -value if value is not None else None
+                return stat_id, sign * value if value is not None else None
             stat_id = self._lookup(group, normalize(line), local)  # fixed numbers in the text
             if stat_id:
                 return stat_id, None
@@ -104,28 +158,59 @@ class StatMatcher:
                 stat_id = self._lookup(group, singular, local)
                 if stat_id:
                     return stat_id, value
+            for template, rolled in partly_fixed(line):
+                stat_id, sign = self._lookup_signed(group, template, local)
+                if stat_id:
+                    return stat_id, sign * rolled
         return None, None
 
     def match_item(self, item):
-        local = (item.category or "").startswith(("weapon", "armour"))
+        local = ((item.category or "").startswith(("weapon", "armour"))
+                 or item.item_class in ("Targes", "Crest Shields"))  # armour without a trade category
         stats = []
+        counts = self.tiers.get(item.item_class, {})
         for mod in item.mods:
             i = 0
             while i < len(mod.lines):
                 line = mod.lines[i]
                 stat_id, value = self.match_line(line, mod.kind, local)
                 used = 1
-                if stat_id is None and i + 1 < len(mod.lines):
-                    joined = line + "\n" + mod.lines[i + 1]
-                    stat_id, value = self.match_line(joined, mod.kind, local)
+                for span in (2, 3):  # one mod written over several lines
+                    if stat_id or i + span > len(mod.lines):
+                        break
+                    stat_id, value = self.match_line("\n".join(mod.lines[i:i + span]), mod.kind, local)
                     if stat_id:
-                        line, used = line + " / " + mod.lines[i + 1], 2
+                        line, used = " / ".join(mod.lines[i:i + span]), span
                 ranges = [r for k in range(i, i + used) if k < len(mod.ranges) for r in mod.ranges[k]]
                 low, high = value_range(line, ranges, value)
-                stats.append(Stat(line, stat_id, value, mod.kind, mod.affix, mod.tier, low=low, high=high))
+                stats.append(Stat(line, stat_id, value, mod.kind, mod.affix, mod.tier,
+                                  counts.get(f"{mod.affix} {mod.name}"), low=low, high=high))
                 i += used
+        stats = add_up(stats)
         add_pseudo(stats)
         return stats
+
+
+def add_up(stats):
+    """The same mod twice on an item (a plain one and a part of another, "+74 to Armour" and "+205 to Armour")
+    becomes one with the sum, as the trade site lists and searches it. The better tier stays."""
+    out, seen = [], {}
+    for s in stats:
+        key = (s.stat_id, to_template(s.text))
+        first = seen.get(key)
+        if s.stat_id is None or s.value is None or first is None:
+            seen[key] = s
+            out.append(s)
+            continue
+        numbers = [float(n) for n in NUMBER_RE.findall(s.text)]
+        first.text = NUMBER_RE.sub(lambda m: f"{'+' if m.group()[0] == '+' else ''}"
+                                             f"{round(float(m.group()) + numbers.pop(0), 2):g}", first.text)
+        first.value += s.value
+        ranged = None not in (first.low, first.high, s.low, s.high)
+        first.low, first.high = (first.low + s.low, first.high + s.high) if ranged else (None, None)
+        if s.tier is not None and (first.tier is None or s.tier < first.tier):
+            first.tier, first.tiers, first.affix = s.tier, s.tiers, s.affix
+    return out
 
 
 def value_range(line, ranges, value):
@@ -192,6 +277,8 @@ def apply_defaults(item, stats, percent):
     if item.rarity == "Unique":
         unique_defaults(stats)
         return
+    if item.category == "map.waystone":  # every waystone mod is Tier 1: searched by the waystone's tier and rarity
+        return
     has_pseudo = any(s.kind == "pseudo" for s in stats)
     explicit = [s for s in stats if s.stat_id and s.kind in EXPLICIT_KINDS]
     if has_pseudo:
@@ -200,10 +287,11 @@ def apply_defaults(item, stats, percent):
         for s in stats:
             if s.kind == "pseudo":
                 s.checked = True
+    explicit = [s for s in explicit if s.stat_id.split(".", 1)[1] not in LOW_VALUE]
     if item.has_tiers:
-        chosen = [s for s in explicit if s.tier is not None and s.tier <= 3]
-        if not chosen:
-            chosen = sorted((s for s in explicit if s.tier is not None), key=lambda s: s.tier)[:3]
+        chosen = [s for s in explicit if s.strong]
+        if not chosen:  # nothing strong: the three best for their number of tiers
+            chosen = sorted((s for s in explicit if s.tier is not None), key=lambda s: s.tier / (s.tiers or 8))[:3]
     else:
         chosen = explicit
     for s in chosen:

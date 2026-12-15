@@ -4,6 +4,8 @@ import json
 import logging
 import os
 
+from .data import write_json
+
 log = logging.getLogger("nekoro")
 
 
@@ -47,7 +49,6 @@ class Presets:
 
     def _save(self):
         try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2)
+            write_json(self.path, self.data, indent=2)
         except OSError:
             log.exception("Saving presets.json failed")

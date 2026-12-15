@@ -28,9 +28,11 @@ when idle) and has no ads.
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/settings.png" width="380" alt="Settings"><br>Settings: keys and Discord status</td>
-    <td align="center">Seller names in the pictures are made up.</td>
+    <td align="center"><img src="docs/screenshots/loot_filter.png" width="380" alt="Loot filter colours, sizes and sounds"><br>Loot filter: colours, sizes, sounds, prices</td>
   </tr>
 </table>
+
+Seller names in the pictures are made up.
 
 ## A few words from me
 
@@ -100,6 +102,13 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
 - **Stash search regex.** Tick mods (life, resistances, movement speed, skill levels...) and minimum
   values, press Copy, then paste with Ctrl+V into the search box of your stash or a vendor. Save a regex
   under a name (also one you typed or found on a website) and copy it again with one click.
+- **Loot filter.** Makes your own version of [NeverSink's filter](https://www.filterblade.xyz) and saves it straight
+  into the game's filter folder, in all 7 strictness versions: *Nekoro 1 Soft* to *Nekoro 7 Uber plus*. Choose the colours
+  (text, background, border), text size and sound (the game's own, or an mp3 or wav file) for each group of items, and one
+  volume for all sounds. Items and stacks worth a lot are highlighted by their poe.ninja price at the moment you save;
+  chosen items or item classes can always be shown or hidden, and hidden items can be shown in small text instead. Your
+  other filters are not touched. In game, pick one in Options > Game > Item Filter, and press the reload button there
+  after every change.
 - **Discord status** (off by default, turn it on in Settings). Shows *Playing Path of Exile 2*, your
   class or ascendancy with its picture, level, and area (act, map, hideout). Your character name and
   your account name (so friends can add you) are shown only if you turn them on in Settings, after
@@ -156,4 +165,5 @@ Python 3.14 with tkinter, no other packages.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Path of Exile is a trademark of Grinding Gear Games.
+MIT, see [LICENSE](LICENSE). The loot filter files in `assets/filters` are NeverSink's, also MIT
+(see [their licence](assets/filters/LICENSE)). Path of Exile is a trademark of Grinding Gear Games.

@@ -49,8 +49,9 @@ def build_query(item, stats, options):
         if item.category:
             type_filters["category"] = {"option": item.category}
         if item.rarity in ("Normal", "Magic", "Rare"):
-            type_filters["rarity"] = {"option": "nonunique"}
-        if options.same_base and item.base:
+            own = item.category == "map.waystone"  # a normal waystone costs less than a rare one of its tier
+            type_filters["rarity"] = {"option": item.rarity.lower() if own else "nonunique"}
+        if item.base and (options.same_base or not item.category):  # no category: at least the same base
             query["type"] = item.base
     if options.min_item_level and item.item_level:
         type_filters["ilvl"] = {"min": item.item_level}

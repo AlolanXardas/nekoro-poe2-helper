@@ -1,5 +1,5 @@
 """The program's window and logic: clipboard watcher, the panel (a view on the left: price, history, search,
-market search, currency rates, regex, settings, about) and its square tool buttons on the right, watched market
+market search, currency rates, regex, loot filter, settings, about) and its square tool buttons on the right, watched market
 searches. New tools go into TOOLS, not into new shortcuts."""
 import copy
 import ctypes
@@ -21,13 +21,14 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .data import (Prices, load_filter_groups, load_item_names, load_stats, load_uniques, resolve_league, site_url,
-                   stat_choices)
+                   stat_choices, write_json)
 from .item import Item, parse_item
 from .market import (GROUP_HELP, GROUP_TYPES, GROUP_VALUE, WEIGHTED, LinkError, blank_query, clean, describe, is_empty,
                      link, needs_login, preset_query, read_link, request)
 from .keys import CopyKeyWatcher, combo_text, is_game
 from .matcher import GOOD_ROLL, StatMatcher, apply_defaults
 from . import __version__
+from . import lootfilter
 from . import regex as stash_regex
 from .net import LIMITER, PACES, RateLimitError
 from .presence import DEFAULT_BUTTONS, Presence
@@ -167,6 +168,7 @@ TOOLS = [
     ("mods", "\uE728", "Market search (like in game) and saved searches"),
     ("rates", "", "Currency rates"),
     ("regex", "", "Stash search regex"),
+    ("loot", "\uE790", "Loot filter"),
     ("browser", "", "Open in browser (trade site)"),
     ("settings", "", "Settings"),
     ("about", "\uE006", "Discord, GitHub and support"),
@@ -177,6 +179,8 @@ HELP = (
     "P = prefix, S = suffix. A rare item has up to 3 of each.\n"
     "T1 = best tier. A higher number means a weaker roll range.\n"
     "Total = all elemental resistances added up.\n"
+    "Checked by itself: T1 to T3, unless that is a weak tier of the mod\n"
+    "(T3 of 3 is the worst), and no minor mods such as light radius.\n"
     "Checked mods are searched with at least the 'min' value.\n"
     "Uncheck mods to find more listings, check more to be stricter.\n"
     "Only instant buyout listings are counted.\n"
@@ -194,6 +198,21 @@ REGEX_HELP = (
     "of the stash or a vendor and paste with Ctrl+V: matching items light up.\n"
     "Any = an item with at least one of the mods, All = items with every one.\n"
     "The game reads at most 250 characters."
+)
+FILTER_HELP = (
+    "Save to the game writes 7 filters, from Nekoro 1 Soft (shows the most) to Nekoro 7 Uber plus (shows the least); "
+    "your other filters stay as they are. NeverSink recommends Semi-strict for beginners, and nothing above Strict while "
+    "levelling.\n"
+    "After every save, press the reload button next to Item Filter in the game's options.\n"
+    "Change: colours, text size and sound of a group. Default = as NeverSink made it (it differs within a group: better "
+    "items stand out more). If the default text could not be read on your background, it turns black or white.\n"
+    "Sounds 1 to 16 are the game's own and can be heard only there. An own file (mp3 or wav) is copied into the filter "
+    "folder. 100% is as loud as NeverSink's filter; the game's own item filter volume comes on top of it.\n"
+    "Prices: everything on the currency exchange (currency, runes, omens, essences, uncut and lineage gems...), also "
+    "stacks worth enough together. Not uniques or equipment. The prices are those of the moment you save: save again for "
+    "new ones.\n"
+    "Always show or hide works in all 7 filters and goes before everything else; one item goes before its whole class.\n"
+    "Special equipment: much sought bases, more quality or sockets than usual, high unidentified tiers."
 )
 SETTINGS_HELP = (
     "Click a category to show or hide its settings.\n"
@@ -279,6 +298,15 @@ DEFAULT_CONFIG = {
     "empty_copy_opens": True,  # Ctrl+C in game where there is no item opens the search
     "open_key": None,  # own key that opens and closes the panel: {"vk", "ctrl", "alt", "shift", "name"}
     "watch_minutes": DEFAULT_MINUTES,  # watched market searches (Saved tab) are checked this often
+    "filter_small": True,  # loot filter: items it hides are shown in small text instead
+    "filter_volume": lootfilter.DEFAULT_VOLUME,  # its sounds, percent of the loudest
+    # {group key of lootfilter.LOOKS: {"text", "back", "border": "#rrggbb", "size": 1-45, "sound": "none", 1-16 or a file,
+    # "volume": percent}}
+    "filter_looks": {},
+    "filter_prices": True,  # items worth at least these are highlighted (poe.ninja prices when the filter is saved)
+    "filter_price_high": [1, "div"],
+    "filter_price_mid": [20, "ex"],
+    "filter_lists": [],  # always show / always hide, see lootfilter.clean_lists
     "watch_sound": True,  # a sound with the note about new listings
 }
 SEARCH_PACES = [("safe", "Safe"), ("fast", "Fast")]
@@ -319,6 +347,8 @@ def load_config(path):
         except (OSError, ValueError):
             logging.exception("Bad config, using defaults")
             return config
+    if not isinstance(saved, dict):
+        saved = {}
     config.update(saved)
     config.pop("theme", None)  # 1.1.0 test builds had named themes; the colour is "window_color" now
     if saved.get("far_away_px") == 700:  # the old default (until 1.1.0), lowered at the user's wish
@@ -330,8 +360,7 @@ def load_config(path):
         config["listings"] = DEFAULT_CONFIG["listings"]
     if set(config) - set(saved):  # write new settings into the file so they can be edited
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
+            write_json(path, config, indent=2)
         except OSError:
             logging.exception("Could not write config.json")
     return config
@@ -370,6 +399,7 @@ class App:
         self._stat_list = None  # every searchable mod, for the market search
         self.market_data = None  # (filter groups, item names) for the market search, once loaded
         self.settings_open = set()  # Settings categories opened (kept while the program runs)
+        self.loot_open = None  # group whose look is being changed in the loot filter view
         self.config = load_config(self.config_path)
         apply_theme(self.config.get("window_color"), self.config.get("stripes", True))
         apply_fonts(self.config.get("text_size", 0))
@@ -399,7 +429,7 @@ class App:
                              lambda: self.events.put(("ui", self._check_clipboard)),
                              lambda: self.events.put(("ui", self.quit)))
         self.keys = CopyKeyWatcher(
-            lambda game, seq, alt: self.events.put(("ui", lambda: self._on_copy_key(game, seq, alt))),
+            lambda game, seq, alt, letter: self.events.put(("ui", lambda: self._on_copy_key(game, seq, alt, letter))),
             lambda front: self.events.put(("ui", lambda: self._on_open_key(front))))
         self.keys.open_key = self.config.get("open_key") or None
         self.last_copy_key = None  # (time, Alt held) of the last Ctrl+C in game
@@ -609,10 +639,11 @@ class App:
             return False
         return True
 
-    def _on_copy_key(self, game, seq, alt=False):
-        """Ctrl+C in game: when the game copies nothing (no item under the cursor), open the search."""
+    def _on_copy_key(self, game, seq, alt=False, letter=False):
+        """Ctrl+C in game: when the game copies nothing (no item under the cursor), open the search. Not with the
+        right Alt (letter): Windows reports it as Ctrl+Alt, and with C it types "ć" in the chat on a Polish keyboard."""
         self.last_copy_key = (time.monotonic(), alt)
-        if not self.config.get("empty_copy_opens", True):
+        if letter or not self.config.get("empty_copy_opens", True):
             return
 
         def check():
@@ -711,8 +742,7 @@ class App:
     def set_config(self, key, value):
         self.config[key] = value
         try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2)
+            write_json(self.config_path, self.config, indent=2)
         except OSError:
             log.exception("Saving config.json failed")
         log.info("Setting %s = %r", key, "(hidden)" if key == "discord_client_id" else value)
@@ -1085,7 +1115,7 @@ class Panel:
 
     def __init__(self, app, game_hwnd):
         self.app, self.game_hwnd = app, game_hwnd
-        self.price = self.search = self.rates = self.history = self.regex = self.settings = self.mods = None
+        self.price = self.search = self.rates = self.history = self.regex = self.settings = self.loot = self.mods = None
         self.about = self.view = None
         self.entered = False
         self.away_since = None
@@ -1144,6 +1174,7 @@ class Panel:
         self.dragging = None  # moving: (dx, dy)
         self.resizing = None  # sizing: (edges, x, y, window x, window y, width, height)
         self.spawn = app.root.winfo_pointerxy()
+        self.asking = False  # a Windows dialog of the panel is open
 
     def size_from_config(self):
         cfg, scale = self.app.config, self.app.scale
@@ -1258,7 +1289,7 @@ class Panel:
             self.app.root.after(10, lambda: self.app.rebuild_panel(self.current_key()))
 
     def current_key(self):
-        for key in ("price", "search", "mods", "rates", "history", "regex", "settings", "about"):
+        for key in ("price", "search", "mods", "rates", "history", "regex", "loot", "settings", "about"):
             if getattr(self, key) is self.view and self.view is not None:
                 return key
         return "settings"
@@ -1335,6 +1366,10 @@ class Panel:
             if self.regex is None:
                 self.regex = RegexView(self)
             self.show(self.regex)
+        elif key == "loot":
+            if self.loot is None:
+                self.loot = LootFilterView(self)
+            self.show(self.loot)
         elif key == "settings":
             self.show_tool("settings")
         elif key == "about":
@@ -1359,6 +1394,7 @@ class Panel:
         self.tools["rates"].set_state(True, view is self.rates)
         self.tools["history"].set_state(True, view is self.history)
         self.tools["regex"].set_state(True, view is self.regex)
+        self.tools["loot"].set_state(True, view is self.loot)
         self.tools["settings"].set_state(True, view is self.settings)
         self.tools["about"].set_state(True, view is self.about)
         self.tools["mods"].set_state(True, view is self.mods)
@@ -1465,7 +1501,7 @@ class Panel:
         if not win.winfo_exists():
             return
         cfg = self.app.config
-        if not cfg["close_on_mouse_leave"]:
+        if not cfg["close_on_mouse_leave"] or self.asking:
             return
         now = time.monotonic()
         x, y = win.winfo_rootx(), win.winfo_rooty()
@@ -1484,6 +1520,26 @@ class Panel:
         elif now - self.opened_at >= cfg["min_open_s"]:
             if abs(px - self.spawn[0]) + abs(py - self.spawn[1]) > cfg["far_away_px"]:
                 self.app.close_panel("mouse moved away")
+
+    def _ask(self, dialog, **options):
+        """A Windows dialog over the panel. The mouse leaves the panel for it, so the panel does not close meanwhile, and
+        after it waits for the mouse as if it had just opened."""
+        self.asking = True
+        try:
+            return dialog(parent=self.win, **options)
+        finally:
+            self.asking, self.entered, self.away_since = False, False, None
+            self.opened_at, self.spawn = time.monotonic(), self.app.root.winfo_pointerxy()
+
+    def ask_color(self, color, title):
+        """The Windows colour window: "#rrggbb", or None when cancelled."""
+        from tkinter import colorchooser
+        picked = self._ask(colorchooser.askcolor, color=color, title=title)
+        return parse_color(picked[1]) if picked and picked[1] else None
+
+    def ask_file(self, title, types):
+        from tkinter import filedialog
+        return self._ask(filedialog.askopenfilename, title=title, filetypes=types) or None
 
     def close(self):
         for tool in [*self.tools.values(), self.close_button]:
@@ -2041,6 +2097,523 @@ class RegexView:
             var.set(False)
             entry.delete(0, "end")
         self._update()
+
+
+class LootFilterView:
+    """Makes loot filters from NeverSink's (lootfilter.py), with the user's own look for each group of items, and saves
+    every strictness version into the game's filter folder."""
+
+    PARTS = [("text", "Text"), ("back", "Background"), ("border", "Border")]
+
+    def __init__(self, panel):
+        self.panel, self.app = panel, panel.app
+        body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
+        tk.Label(body, text="Loot filter", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
+        tk.Label(body, text=f"Based on NeverSink's filter {lootfilter.version()}.", bg=BG, fg=DIM, font=FONT_S,
+                 anchor="w").pack(fill="x")
+        self.help_anchor = tk.Frame(body, bg=BG)
+        self.help_anchor.pack(fill="x")
+        self.help = tk.Label(body, text=FILTER_HELP, bg=PANEL, fg=FG, font=FONT_S, justify="left", padx=8, pady=6,
+                             wraplength=panel.text_width)
+        bar = tk.Frame(body, bg=BG)
+        bar.pack(fill="x", pady=(8, 0))
+        small_button(bar, "Save to the game", self._save)
+        small_button(bar, "Open folder", self._open_folder)
+        self.status = tk.Label(body, text="Saves all 7 strictness versions, Nekoro 1 Soft to Nekoro 7 Uber plus.", bg=BG,
+                               fg=DIM, font=FONT_S, anchor="w", justify="left", wraplength=panel.text_width)
+        self.status.pack(fill="x", pady=(4, 0))
+
+        line = tk.Frame(body, bg=BG)
+        line.pack(fill="x", pady=(10, 0))
+        tk.Label(line, text="Sound volume", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
+        self._number(line, self._volume(), self._set_volume, 1, 100).pack(side="left", ipady=1)
+        tk.Label(line, text="%", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(3, 0))
+
+        self.rows = {}  # group key: (its frame, the example label, the frame around it, the button)
+        self.fields = {}  # part: Entry, of the group being changed
+        self.editor = None
+        self.saving = False
+        labels = {key: label for key, label, _ in lootfilter.GROUPS}
+        self.hidden_box = self._option(body, "Show hidden items in small text", "filter_small", ("small",))
+        self._row(self.hidden_box, "small", labels["small"], row_color(0))
+        self.price_box = self._option(body, "Highlight valuable items by poe.ninja prices", "filter_prices",
+                                      ("price_high", "price_mid"))
+        for i, key in enumerate(("price_high", "price_mid")):
+            self._row(self.price_box, key, self._price_label(key), row_color(i))
+            self._price_fields(key)
+
+        tk.Label(body, text="Always show or hide", bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(10, 2))
+        line = tk.Frame(body, bg=BG)
+        line.pack(fill="x")
+        tk.Label(line, text="Item or class", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
+        self.add_entry = tk.Entry(line, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
+        self.add_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self.add_entry.bind("<KeyRelease>", self._find)
+        self.add_entry.bind("<Return>", lambda e: (self._add_found(), "break")[1])
+        self.add_entry.bind("<Down>", lambda e: self._move_found(1))
+        self.add_entry.bind("<Up>", lambda e: self._move_found(-1))
+        self.add_entry.bind("<Escape>", lambda e: self._clear_found())
+        self.found, self.names = [], None  # entries offered; every name that can be added, loaded when first needed
+        self.found_box = tk.Frame(body, bg=BG)
+        self.found_box.pack(fill="x")
+        self.found_list = tk.Listbox(self.found_box, bg=PANEL, fg=FG, font=FONT_S, relief="flat", selectbackground=ACCENT,
+                                     selectforeground=BG, highlightthickness=0, activestyle="none")
+        self.found_list.bind("<ButtonRelease-1>", lambda e: self.frame.after(1, self._add_found))
+        self.nothing = tk.Label(self.found_box, text="Nothing found. A unique is listed under its base type.", bg=BG, fg=DIM,
+                                font=FONT_S, anchor="w")
+        self.lists_box = tk.Frame(body, bg=BG)
+        self.lists_box.pack(fill="x")
+        self._row(body, "always", "Always shown items", row_color(0))
+        self._show_lists()
+
+        tk.Label(body, text="Looks", bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(10, 2))
+        for i, (key, label, _) in enumerate(g for g in lootfilter.GROUPS if g[0] != "small"):
+            self._row(body, key, label, row_color(i))
+        if self.app.loot_open in self.rows:
+            self._open_editor(self.app.loot_open)
+
+    def toggle_help(self):
+        toggle_help(self)
+
+    def on_enter(self):
+        pass
+
+    # looks ---------------------------------------------------------------------
+    def _looks(self):
+        return lootfilter.clean_looks(self.app.config.get("filter_looks"))
+
+    def _change(self, key, value):
+        self.app.set_config(key, value)
+        self.status.config(text="Changed. Press Save to the game to use it.", fg=ACCENT)
+
+    def _option(self, body, text, setting, keys):
+        """A checkbox; the box it returns, with the rows `keys`, shows only while it is ticked."""
+        on = tk.BooleanVar(value=bool(self.app.config.get(setting)))
+        outer = tk.Frame(body, bg=BG)
+        box = tk.Frame(outer, bg=BG)
+
+        def show():
+            if on.get():
+                box.pack(fill="x")
+                return
+            if self.app.loot_open in keys and self.editor is not None:
+                self._close_editor()
+            box.pack_forget()
+            outer.configure(height=1)  # a frame keeps its size when its last child goes
+
+        def changed():
+            self._change(setting, on.get())
+            show()
+            self.panel.relayout()
+
+        tk.Checkbutton(body, text=text, variable=on, anchor="w", command=changed, **check_style(BG)).pack(
+            fill="x", pady=(8, 0))
+        outer.pack(fill="x")
+        show()
+        return box
+
+    def _number(self, parent, value, setter, low, high, width=5):
+        """A field for a number from low to high; a wrong one turns red and is not used."""
+        entry = tk.Entry(parent, width=width, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S,
+                         justify="right")
+        entry.insert(0, f"{value:g}")
+
+        def changed(event=None):
+            try:
+                number = float(entry.get().replace(",", "."))
+            except ValueError:
+                number = None
+            valid = number is not None and low <= number <= high
+            entry.config(fg=FG if valid else LOW)
+            if valid:
+                setter(int(number) if number.is_integer() else number)
+
+        entry.bind("<KeyRelease>", changed)
+        entry.bind("<FocusOut>", changed)
+        return entry
+
+    def _volume(self):
+        volume = self.app.config.get("filter_volume")
+        return volume if type(volume) in (int, float) and 1 <= volume <= 100 else lootfilter.DEFAULT_VOLUME
+
+    def _set_volume(self, value):
+        if value != self._volume():
+            self._change("filter_volume", value)
+
+    # prices ----------------------------------------------------------------------
+    def _price(self, key):
+        """(number, "div" or "ex") from which items get the look `key`."""
+        value = self.app.config.get(f"filter_{key}")
+        if (isinstance(value, list) and len(value) == 2 and type(value[0]) in (int, float) and value[0] > 0
+                and value[1] in ("div", "ex")):
+            return tuple(value)
+        return tuple(DEFAULT_CONFIG[f"filter_{key}"])
+
+    def _price_label(self, key):
+        number, unit = self._price(key)
+        return f"Worth {number:g} {unit} or more"
+
+    def _price_fields(self, key):
+        head = self.rows[key][3].master
+        number, unit = self._price(key)
+
+        def change(number=None, unit=None):
+            old = self._price(key)
+            new = (old[0] if number is None else number, unit or old[1])
+            if new != old:
+                self._change(f"filter_{key}", list(new))
+                self.rows[key][1].config(text=self._price_label(key))
+
+        units = tk.StringVar()
+        menu = tk.OptionMenu(head, units, "")
+        style_menu(menu)
+        SettingsView._fill(self, menu, units, [("div", "div"), ("ex", "ex")], unit, lambda u: change(unit=u))
+        menu.pack(side="right", padx=(4, 8))
+        self._number(head, number, lambda n: change(number=n), 0.01, 100000).pack(side="right", ipady=1)
+
+    # always show or hide -------------------------------------------------------------
+    EQUIPMENT = ("Accessories", "Armour", "Weapons", "Flasks", "Jewels", "Maps", "Sanctum")  # groups with rarities
+
+    def _lists(self):
+        return lootfilter.clean_lists(self.app.config.get("filter_lists"))
+
+    def _load_names(self):
+        """Item classes and base types: those in NeverSink's filter and every one on the trade site."""
+        self.names = []  # loading
+        cache = self.app.cache_dir
+
+        def work():
+            bases, classes = lootfilter.known_names()
+            try:
+                groups = {base: group for _, base, group in load_item_names(cache)}
+            except Exception as err:  # no internet: the filter's own names are enough to go on
+                log.warning("Item names for the loot filter not loaded: %s", err)
+                groups = {}
+            names = [(c, True, "item class", c not in lootfilter.NO_RARITY) for c in classes]
+            names += [(b, False, groups.get(b, "").lower(), groups.get(b) in self.EQUIPMENT)
+                      for b in bases | set(groups)]
+            return sorted(names, key=lambda n: (not n[1], len(n[0]), n[0]))
+
+        def loaded(names, err):
+            if self.frame.winfo_exists():
+                self.names = names or []
+                self._find()
+
+        self.app.run_bg(work, loaded)
+
+    def _find(self, event=None):
+        if event is not None and event.keysym in ("Up", "Down", "Return", "Escape"):
+            return
+        words = self.add_entry.get().lower().split()
+        if words and self.names is None:
+            self._load_names()
+        text = " ".join(words)
+        found = [n for n in self.names or () if all(w in n[0].lower() for w in words)] if words else []
+        self.found = sorted(found, key=lambda n: not n[0].lower().startswith(text))[:8]
+        lst = self.found_list
+        lst.delete(0, "end")
+        for i, (name, is_class, group, _) in enumerate(self.found):
+            lst.insert("end", f" All {name}" if is_class else f" {name}" + (f"   ({group})" if group else ""))
+            lst.itemconfig(i, background=PANEL if i % 2 else STRIPE)
+        if self.found:
+            lst.config(height=len(self.found))
+            lst.selection_set(0)
+            lst.pack(fill="x", pady=(2, 4))
+        else:
+            lst.pack_forget()
+            self.found_box.configure(height=1)
+        if words and self.names and not self.found:
+            self.nothing.pack(fill="x")
+        else:
+            self.nothing.pack_forget()
+        self.panel.relayout()
+
+    def _clear_found(self):
+        """Esc: closes the list of names first, the panel with the next press."""
+        if not self.found:
+            return None
+        self.add_entry.delete(0, "end")
+        self._find()
+        return "break"
+
+    def _move_found(self, step):
+        if self.found:
+            current = self.found_list.curselection()
+            i = max(0, min(len(self.found) - 1, (current[0] if current else -1) + step))
+            self.found_list.selection_clear(0, "end")
+            self.found_list.selection_set(i)
+        return "break"
+
+    def _add_found(self):
+        current = self.found_list.curselection()
+        if not self.found or not current:
+            return
+        name, is_class, _, has_rarity = self.found[current[0]]
+        lists = self._lists()
+        if not has_rarity and any(e["name"] == name and e["class"] == is_class for e in lists):
+            self.status.config(text=f"{name} is on the list already.", fg=WARN)
+        else:
+            lists.append({"name": name, "class": is_class, "show": True, "rarity": "any" if has_rarity else None})
+            self._change("filter_lists", lists)
+        self.add_entry.delete(0, "end")
+        self._find()
+        self._show_lists()
+
+    def _show_lists(self):
+        box = self.lists_box
+        for child in box.winfo_children():
+            child.destroy()
+        lists = self._lists()
+        box.columnconfigure(0, weight=1)
+        for i, entry in enumerate(lists):
+            color = stripe_row(box, i, 4, i + 1)
+            tk.Label(box, text=f"All {entry['name']}" if entry["class"] else entry["name"], bg=color, fg=FG, font=FONT_S,
+                     anchor="w", padx=4).grid(row=i, column=0, sticky="w")
+            menus = [("show", [("Show", True), ("Hide", False)])]
+            if entry["rarity"]:
+                menus.append(("rarity", [(label, key) for key, label, _ in lootfilter.RARITIES]))
+            for c, (part, options) in enumerate(menus):
+                var = tk.StringVar()
+                menu = tk.OptionMenu(box, var, "")
+                style_menu(menu)
+                SettingsView._fill(self, menu, var, options, entry[part],
+                                   lambda v, i=i, part=part: self._edit_list(i, part, v))
+                menu.grid(row=i, column=1 + c, sticky="ew", padx=(6, 0), pady=2)
+            small_button(box, "×", lambda i=i: self._edit_list(i, None, None), side=None).grid(row=i, column=3,
+                                                                                              padx=(6, 4), pady=2)
+        if not lists:
+            box.configure(height=1)
+        self.panel.relayout()
+
+    def _edit_list(self, i, part, value):
+        lists = self._lists()
+        if part is None:
+            del lists[i]
+        else:
+            lists[i][part] = value
+            if part == "show" and not value and lists[i]["rarity"] == "any":
+                lists[i]["rarity"] = "nmr"  # hiding a base type would hide its uniques too: only when asked for
+        self._change("filter_lists", lists)
+        self.frame.after(1, self._show_lists)  # not inside the menu's own callback
+
+    def _row(self, parent, key, label, color):
+        """One group: its name drawn like its usual drops, and a button for its colours and size."""
+        row = tk.Frame(parent, bg=color, padx=4, pady=3)
+        row.pack(fill="x")
+        head = tk.Frame(row, bg=color)
+        head.pack(fill="x")
+        border = tk.Frame(head)
+        border.pack(side="left")
+        example = tk.Label(border, text=label, padx=8, pady=1, cursor="hand2")
+        example.pack(padx=1, pady=1)
+        example.bind("<ButtonRelease-1>", lambda e: self._toggle(key))
+        button = small_button(head, "Change", lambda: self._toggle(key), side="right")
+        self.rows[key] = row, example, border, button
+        self._show(key)
+
+    def _show(self, key):
+        _, example, border, _ = self.rows[key]
+        text, back, edge, size = lootfilter.preview(key, self._looks().get(key, {}))
+        dark = "#%02x%02x%02x" % lootfilter.DARK
+        example.config(fg=text, bg=back or dark, font=("Segoe UI", -max(7, round(size * 0.4 * self.app.scale))))
+        border.config(bg=edge or back or dark)
+
+    def _toggle(self, key):
+        opened = self.app.loot_open
+        if opened:
+            self._close_editor()
+        if opened != key:
+            self._open_editor(key)
+        self.panel.relayout()
+
+    def _close_editor(self):
+        self._typed_all()
+        self.rows[self.app.loot_open][3].config(text="Change")
+        editor, self.app.loot_open, self.editor, self.fields = self.editor, None, None, {}
+        editor.destroy()
+
+    def _open_editor(self, key):
+        self.app.loot_open = key
+        row, button = self.rows[key][0], self.rows[key][3]
+        button.config(text="Close")
+        color = row.cget("bg")
+        grid = self.editor = tk.Frame(row, bg=color, padx=8, pady=4)
+        grid.pack(fill="x")
+        for r, (part, label) in enumerate(self.PARTS):
+            tk.Label(grid, text=label, bg=color, fg=FG, font=FONT_S, anchor="w").grid(row=r, column=0, sticky="w",
+                                                                                    padx=(0, 10))
+            entry = tk.Entry(grid, width=9, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
+            entry.grid(row=r, column=1, ipady=1)
+            entry.bind("<Return>", lambda e, p=part: (self._typed(p), "break")[1])
+            entry.bind("<FocusOut>", lambda e, p=part: self._typed(p))
+            self.fields[part] = entry
+            small_button(grid, "Pick…", lambda p=part: self._pick(p), side=None).grid(row=r, column=2, padx=(6, 0),
+                                                                                     pady=2)
+            small_button(grid, "Default", lambda p=part: self._set(p, None), side=None).grid(row=r, column=3,
+                                                                                          padx=(6, 0))
+            if part != "text":
+                small_button(grid, "None", lambda p=part: self._set(p, "none"), side=None).grid(row=r, column=4,
+                                                                                              padx=(6, 0))
+        r = len(self.PARTS)
+        tk.Label(grid, text="Size", bg=color, fg=FG, font=FONT_S, anchor="w").grid(row=r, column=0, sticky="w")
+        look = self._looks().get(key, {})
+        size, current = tk.StringVar(), look.get("size")
+        menu = tk.OptionMenu(grid, size, "")
+        style_menu(menu)
+        menu.grid(row=r, column=1, columnspan=2, sticky="w", pady=2)
+        default = f"Default ({lootfilter.SMALL_SIZE})" if key == "small" else "Default"
+        sizes = sorted({*lootfilter.SIZES, *([current] if current else [])})
+        SettingsView._fill(self, menu, size, [(default, None)] + [(str(n), n) for n in sizes], current,
+                           lambda n: self._set("size", n))
+        tk.Label(grid, text="Sound", bg=color, fg=FG, font=FONT_S, anchor="w").grid(row=r + 1, column=0, sticky="w")
+        box = tk.Frame(grid, bg=color)
+        box.grid(row=r + 1, column=1, columnspan=4, sticky="w", pady=2)
+        sound, current = tk.StringVar(), look.get("sound")
+        menu = tk.OptionMenu(box, sound, "")
+        style_menu(menu)
+        menu.pack(side="left")
+        options = [("Default", None), ("None", "none")] + [(f"Sound {n}", n) for n in lootfilter.SOUNDS]
+        if isinstance(current, str) and current != "none":
+            options.append((os.path.basename(current), current))
+        SettingsView._fill(self, menu, sound, options + [("Own file…", "file")], current, self._set_sound)
+        tk.Label(box, text="Volume", bg=color, fg=FG, font=FONT_S).pack(side="left", padx=(12, 6))
+        volume, current = tk.StringVar(), look.get("volume")
+        menu = tk.OptionMenu(box, volume, "")
+        style_menu(menu)
+        menu.pack(side="left")
+        volumes = sorted({5, 10, 15, 20, 30, 40, 50, 75, 100, *([current] if current else [])})
+        SettingsView._fill(self, menu, volume, [("Default", None)] + [(f"{n}%", n) for n in volumes], current,
+                           lambda n: self._set("volume", n))
+        for part in self.fields:
+            self._show_field(part)
+
+    def _show_field(self, part):
+        look, entry = self._looks().get(self.app.loot_open, {}), self.fields[part]
+        entry.delete(0, "end")
+        entry.insert(0, look.get(part, "default"))
+        entry.config(fg=FG if part in look else DIM)
+
+    def _read(self, part):
+        """(is it valid, value) of a typed colour; None = NeverSink's."""
+        text = self.fields[part].get().strip().lower()
+        if text in ("", "default") or text == "none" and part != "text":
+            return True, "none" if text == "none" else None
+        color = parse_color(text)
+        return color is not None, color
+
+    def _typed(self, part):
+        if part not in self.fields or not self.fields[part].winfo_exists():
+            return True
+        valid, value = self._read(part)
+        if valid:
+            self._set(part, value)
+        else:
+            self.fields[part].config(fg=LOW)
+        return valid
+
+    def _typed_all(self):
+        return all([self._typed(part) for part in list(self.fields)])
+
+    def _pick(self, part):
+        key = self.app.loot_open
+        shown = dict(zip(("text", "back", "border"), lootfilter.preview(key, self._looks().get(key, {}))))
+        title = f"{self.rows[key][1].cget('text')}: {dict(self.PARTS)[part].lower()}"
+        color = self.panel.ask_color(shown[part] or "#141414", title)
+        if color and self.frame.winfo_exists() and self.app.loot_open == key:
+            self._set(part, color)
+
+    def _set(self, part, value):
+        key, looks = self.app.loot_open, self._looks()
+        look = looks.setdefault(key, {})
+        if look.get(part) != value:
+            look.pop(part, None)
+            if value is not None:
+                look[part] = value
+            self._change("filter_looks", {k: l for k, l in looks.items() if l})
+            self._show(key)
+        if part in self.fields:  # only this one: another may hold a colour still being typed
+            self._show_field(part)
+
+    def _set_sound(self, value):
+        key = self.app.loot_open
+        if value == "file":
+            value = self.panel.ask_file("Sound for the loot filter", [("Sounds", "*.mp3 *.wav")])
+            if not value or not self.frame.winfo_exists() or self.app.loot_open != key:
+                value = self._looks().get(key, {}).get("sound")  # cancelled: the menu shows the old one again
+        if self.frame.winfo_exists() and self.app.loot_open == key:
+            self._set("sound", value)
+            self.frame.after(1, self._reopen_editor)  # the menu lists the chosen file
+
+    def _reopen_editor(self):
+        key = self.app.loot_open
+        if key and self.frame.winfo_exists():
+            self._close_editor()
+            self._open_editor(key)
+
+    # saving ----------------------------------------------------------------------
+    def _save(self):
+        if not self._typed_all():  # a colour still being typed counts too
+            self.status.config(text="Write colours as #rrggbb, for example #ff8800. Nothing was saved.", fg=WARN)
+            return
+        if not self.app.config.get("filter_prices"):
+            self._write(None)
+            return
+        prices = self.app.prices
+        if self.saving:
+            return
+        if prices is None:
+            self.status.config(text="Still loading the league: try again in a moment.", fg=WARN)
+            return
+        self.saving = True
+        self.status.config(text="Loading prices…", fg=DIM)
+
+        def work():
+            prices.refresh(everything=True)
+            return prices, {base for _, base, _ in load_item_names(self.app.cache_dir)}
+
+        def loaded(found, err):
+            self.saving = False
+            if not self.frame.winfo_exists():
+                return
+            if err or not prices.exalted_per_divine:
+                log.warning("Prices for the loot filter not loaded: %s", err)
+                self.status.config(text="Could not load the prices. Nothing was saved: try again, or untick the highlight "
+                                        "by prices.", fg=WARN)
+                return
+            self._write(found)
+
+        self.app.run_bg(work, loaded)
+
+    def _write(self, found):
+        """Saves the filters; found: (Prices, base types on the trade site) or None without the highlight by prices."""
+        looks, own, note = self._looks(), "", ""
+        try:
+            own = lootfilter.list_blocks(self._lists(), looks)
+            if found:
+                prices, bases = found
+                rate = prices.exalted_per_divine
+                values = {name: value for name, value in prices.by_name.items()
+                          if prices.traded.get(name, 0) >= 1}  # hardly traded: the price says little (as in the rates)
+                high, mid = (n if unit == "div" else n / rate for n, unit in map(self._price, ("price_high", "price_mid")))
+                own += lootfilter.price_blocks(values, high, mid, bases | lootfilter.known_names()[0], looks)
+                note = f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
+            sounds = {look["sound"] for look in looks.values() if isinstance(look.get("sound"), str)} - {"none"}
+            folder = lootfilter.save(lootfilter.make(looks, bool(self.app.config.get("filter_small")), self._volume(), own),
+                                     sounds=sorted(sounds))
+        except (lootfilter.FilterError, OSError) as e:
+            log.warning("Loot filters not saved: %s", e)
+            self.status.config(text=str(e), fg=WARN)
+            return
+        log.info("Loot filters saved: %s", folder)
+        self.status.config(text="Saved Nekoro 1 Soft to Nekoro 7 Uber plus. In game: Options > Game > Item Filter, press "
+                                f"the reload button and choose one.{note}", fg=FG)
+
+    def _open_folder(self):
+        folder = lootfilter.game_folder()
+        if os.path.isdir(folder):
+            os.startfile(folder)
+        else:
+            self.status.config(text=f"The game's folder is missing: {folder}", fg=WARN)
 
 
 class MarketView:
@@ -2798,6 +3371,10 @@ class MarketView:
             return
         payload = request(query)
         app = self.app
+        if app.prices is None:
+            self._message("Still loading the league: try again in a moment.")
+            return
+        league, prices = app.league, app.prices  # a new league may replace them during the search
         key = json.dumps(payload, sort_keys=True)
         cached = app.recent.get(key)
         if cached and time.monotonic() - cached[0] < SAME_SEARCH_S:
@@ -2815,10 +3392,13 @@ class MarketView:
                 log.info("Market search result: %d listings", result.total)
             self._show(result, err)
 
-        app.run_bg(lambda: search(app.league, payload, app.prices, app.config["listings"]), done)
+        app.run_bg(lambda: search(league, payload, prices, app.config["listings"]), done)
 
     def _show(self, result, err):
         if not self.frame.winfo_exists():
+            return
+        if self.app.prices is None:
+            self.frame.after(1000, lambda: self._show(result, err))
             return
         self.search_btn.config(state="normal")
         for child in self.listing_box.winfo_children():
@@ -3275,11 +3855,9 @@ class SettingsView:
         self._set_color(color)
 
     def _pick_color(self):
-        from tkinter import colorchooser
-        current = parse_color(self.color.get()) or DEFAULT_COLOR
-        picked = colorchooser.askcolor(color=current, parent=self.panel.win, title="Window colour")
-        if picked and picked[1]:
-            self._set_color(picked[1])
+        color = self.panel.ask_color(parse_color(self.color.get()) or DEFAULT_COLOR, "Window colour")
+        if color:
+            self._set_color(color)
 
     def _set_color(self, color):
         color = parse_color(color)
@@ -3391,6 +3969,9 @@ class PriceView:
         self.rows = []
         self.first = True  # the automatic first search may drop good-roll filters once
         self.note = ""  # shown with the warnings of the next result
+        if item.waystone_tier and item.rarity != "Unique":
+            self.note = (f"The price of any {item.rarity.lower()} Tier {item.waystone_tier} waystone. "
+                         "Check mods to narrow the search.")
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
         self._header(body)
         self.help = tk.Label(body, text=HELP, bg=PANEL, fg=FG, font=FONT_S, justify="left", padx=8, pady=6)
@@ -3445,7 +4026,7 @@ class PriceView:
             var = tk.BooleanVar(value=stat.checked)
             box = tk.Checkbutton(grid, variable=var, bg=color, activebackground=color, selectcolor=PANEL,
                                  highlightthickness=0, bd=0)
-            tag_color = TAG_COLORS.get(stat.tag[:1] if stat.kind != "pseudo" else "Total", DIM)
+            tag_color = TAG_COLORS.get("Total" if stat.kind == "pseudo" else stat.tag[:1] if stat.affix else "", DIM)
             tag_text = stat.tag
             if not tag_text and stat.roll is not None:  # uniques: how good the roll is, 100% = best
                 tag_text, tag_color = f"{stat.roll:.0%}", ACCENT if stat.roll >= GOOD_ROLL else DIM
@@ -3478,7 +4059,7 @@ class PriceView:
         opts = tk.Frame(body, bg=BG)
         opts.pack(fill="x", pady=(2, 6))
         plain = self.item.rarity == "Normal" or self.item.unidentified
-        self.same_base = tk.BooleanVar(value=plain)
+        self.same_base = tk.BooleanVar(value=plain or not self.item.category)
         self.min_ilvl = tk.BooleanVar(value=plain)
         if self.item.base and self.item.rarity not in ("Unique", "Gem"):
             self._check(opts, "Same base type", self.same_base)
@@ -3558,10 +4139,16 @@ class PriceView:
         SAME_SEARCH_S ago (then the result is reused and the note says so, to spare the trade site limit)."""
         if self.search_btn is not None and str(self.search_btn["state"]) == "disabled":
             return
+        app = self.app
+        if app.prices is None:  # a league is loading
+            self.summary.config(text="Loading the league…")
+            self.frame.after(1000, lambda: self.summary.cget("text") == "Loading the league…"
+                             and self.search(then, force))
+            return
         if force:
             self.first, self.note, self.stored = False, "", None
         query = self._query()
-        app = self.app
+        league, prices = app.league, app.prices  # a new league may replace them during the search
         self.summary.config(text="Searching…")
         self.detail.config(text="")
         if self.search_btn is not None:
@@ -3582,16 +4169,19 @@ class PriceView:
         def done(result, err):
             if result:
                 app.recent[key] = (time.monotonic(), result)
-                fmt = app.prices.format_exalted
+                fmt = prices.format_exalted
                 cheapest, typical = estimate(result.listings)
                 log.info("Result: %d listings, typical %s, cheapest %s, prices %s", result.total, fmt(typical),
                          fmt(cheapest), [f"{l.amount:g} {l.currency} {l.seller}" for l in result.listings])
             self._finish(result, err, then)
 
-        app.run_bg(lambda: search(app.league, query, app.prices, count), done)
+        app.run_bg(lambda: search(league, query, prices, count), done)
 
     def _finish(self, result, err, then):
         if not self.alive():
+            return
+        if self.app.prices is None:  # a league is loading: its rates are needed to show the prices
+            self.frame.after(1000, lambda: self._finish(result, err, then))
             return
         if self.search_btn is not None:
             self.search_btn.config(state="normal")
@@ -3600,6 +4190,10 @@ class PriceView:
             log.info("No listings with these good rolls, searching any roll")
             self.note = "No listings with rolls this good: the price is that of any copy."
             self.search(then=then)
+            return
+        if result is not None and not result.listings and self.item.rarity == "Gem":
+            log.info("No listings of this gem, asking poe.ninja")  # lineage gems sell on the currency exchange
+            self._currency_price()
             return
         self._show_result(result, err)
         if then and result:

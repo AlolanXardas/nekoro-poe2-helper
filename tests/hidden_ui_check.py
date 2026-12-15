@@ -1,6 +1,6 @@
 """Builds the panel with every window kept hidden (never mapped, no focus change) and runs it through:
 four copied items (one unique), the search view (also opened by Ctrl+C with nothing copied), a unique and a currency
-picked by name, currency rates and the tool buttons. Uses 3 trade searches and poe.ninja. Run: python -I tests/hidden_ui_check.py"""
+picked by name, currency rates and the tool buttons. Uses 6 trade searches and poe.ninja. Run: python -I tests/hidden_ui_check.py"""
 import os, sys, tkinter as tk
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -63,6 +63,9 @@ steps = [
     ("pick a unique", lambda: search_pick("raven", "unique"), "price"),
     ("search button", lambda: app.panel._tool("search"), "search"),
     ("pick a currency", lambda: search_pick("divine", "currency"), "price"),
+    ("rare waystone", lambda: show_file("waystone_rare_1_0.txt"), "price"),
+    ("chest with equal mods", lambda: show_file("chest_same_mods_1_0.txt"), "price"),
+    ("lineage gem", lambda: app._show_item("Item Class: Support Gems\nRarity: Gem\nArjun's Medal\n--------\nSupport", 0), "price"),
     ("help button", lambda: app.panel._tool("help"), "help"),
 ]
 state = {"i": 0, "waited": 0, "expect": None}

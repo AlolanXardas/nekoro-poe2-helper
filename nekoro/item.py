@@ -5,7 +5,14 @@ from dataclasses import dataclass, field
 SEPARATOR = "--------"
 KIND_MARKERS = ("implicit", "rune", "enchant", "crafted", "fractured", "desecrated")
 MARKER_RE = re.compile(r"\s+\((" + "|".join(KIND_MARKERS) + r")\)$")
-RANGE_RE = re.compile(r"\((-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)\)")  # roll range after a value: 41(30-50)
+# roll range after a value: 41(30-50), or the one fixed value of a mod changed since: 59(50)
+RANGE_RE = re.compile(r"\((-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)\)|(?<=\d)\((-?\d+(?:\.\d+)?)\)")
+WAYSTONE_RE = re.compile(r"Waystone \(Tier (\d+)\)")  # since 1.0 the tier is only in the name
+# Targes and Crest Shields are in no trade category (0 listings in armour.shield): searched by their base
+NO_CATEGORY_RE = re.compile(r"(?:(?:Runeforged|Runemastered) )?\S+ (?:Targe|Crest Shield)\b")
+SKILL_RE = re.compile(r"Grants Skill: Level \d+ ")
+UNUSABLE = "You cannot use this item."  # stands before the name, in a section of its own
+USAGE_LINES = ("Can be used in a ", "Place into an allocated Jewel Socket", "Right click to ")  # not mods
 NOTE_RE = re.compile(r"\s+—\s+Unscalable Value$")  # advanced copy note on some unique mods
 MARKUP_RE = re.compile(r"\[([^\]|]*)\|([^\]]*)\]")
 MARKUP_SIMPLE_RE = re.compile(r"\[([^\]|]*)\]")
@@ -17,7 +24,7 @@ STATUS_LINES = {
 # Item Class text -> trade category. Checked in order, first match wins.
 CATEGORIES = [
     ("body armour", "armour.chest"), ("helmet", "armour.helmet"), ("glove", "armour.gloves"),
-    ("boot", "armour.boots"), ("shield", "armour.shield"), ("foci", "armour.focus"),
+    ("boot", "armour.boots"), ("crest shield", None), ("shield", "armour.shield"), ("foci", "armour.focus"),
     ("focus", "armour.focus"), ("buckler", "armour.buckler"), ("quiver", "armour.quiver"),
     ("amulet", "accessory.amulet"), ("ring", "accessory.ring"), ("belt", "accessory.belt"),
     ("jewel", "jewel"), ("charm", "flask.charm"), ("life flask", "flask.life"),
@@ -27,7 +34,7 @@ CATEGORIES = [
     ("two hand mace", "weapon.twomace"), ("spear", "weapon.spear"), ("flail", "weapon.flail"),
     ("claw", "weapon.claw"), ("dagger", "weapon.dagger"), ("one hand sword", "weapon.onesword"),
     ("two hand sword", "weapon.twosword"), ("one hand axe", "weapon.oneaxe"),
-    ("two hand axe", "weapon.twoaxe"), ("talisman", "weapon.talisman"),
+    ("two hand axe", "weapon.twoaxe"), ("talisman", "weapon.talisman"), ("trap", "weapon.trap"),
     ("waystone", "map.waystone"), ("tablet", "map.tablet"), ("relic", "sanctum.relic"),
     ("omen", "currency.omen"), ("soul core", "currency.soulcore"), ("idol", "currency.idol"),
     ("support gem", "gem.supportgem"), ("meta gem", "gem.metagem"), ("skill gem", "gem.activegem"),
@@ -80,8 +87,8 @@ def clean_line(line):
     """Returns (text, kind marker or None, roll ranges)."""
     line = MARKUP_RE.sub(r"\2", line)
     line = MARKUP_SIMPLE_RE.sub(r"\1", line)
-    ranges = [(float(a), float(b)) for a, b in RANGE_RE.findall(line)]
-    line = RANGE_RE.sub("", line)
+    ranges = [(float(a or one), float(b or one)) for a, b, one in RANGE_RE.findall(line)]
+    line = RANGE_RE.sub("", line).replace("()", "")
     line = NOTE_RE.sub("", line)
     kind = None
     while True:
@@ -90,7 +97,10 @@ def clean_line(line):
             break
         kind = kind or m.group(1)
         line = line[: m.start()]
-    return line.strip(), kind, ranges
+    line = line.strip()
+    if SKILL_RE.match(line):
+        kind = "skill"
+    return line, kind, ranges
 
 
 def parse_header(line):
@@ -137,6 +147,10 @@ def parse_item(text):
 
     item = Item(raw=text)
     names = []
+    if any(line.startswith(UNUSABLE) for line in sections[0]):
+        sections[0] = [line for line in sections[0] if not line.startswith(UNUSABLE)]
+        if len(sections[0]) <= 2 and len(sections) > 1:  # only class and rarity: the names are in the next one
+            sections[0] += sections.pop(1)
     for line in sections[0]:
         if line.startswith("Item Class:"):
             item.item_class = line.split(":", 1)[1].strip()
@@ -150,6 +164,12 @@ def parse_item(text):
         item.name = names[0]
         if item.rarity in ("Normal", "Gem", "Currency", "Unique") or len(names) == 1 and item.rarity == "Rare":
             item.base = names[-1]
+
+    if item.base is None and (m := NO_CATEGORY_RE.search(item.name)):
+        item.base = m.group()
+    m = WAYSTONE_RE.search(item.base or item.name)
+    if m:
+        item.waystone_tier = int(m.group(1))
 
     mods_start = None
     for i, sec in enumerate(sections[1:], start=1):
@@ -183,7 +203,7 @@ def parse_item(text):
         block = None  # Mod collecting lines without a header (normal copy)
         mod = None  # Mod opened by an advanced-copy header
         for line in sec:
-            if line in STATUS_LINES or line.startswith("Note:"):
+            if line in STATUS_LINES or line.startswith(("Note:", *USAGE_LINES)):
                 continue
             if line.startswith("{") and line.endswith("}"):
                 mod = parse_header(line)

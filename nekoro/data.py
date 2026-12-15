@@ -18,20 +18,39 @@ NINJA_TYPES = [
 ]
 
 
+def write_json(path, data, indent=None):
+    """Through a second file, so a crash or power cut while writing never leaves half a file."""
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent)
+    os.replace(path + ".tmp", path)
+
+
+def read_json(path):
+    """The file's content, or None when it is missing or damaged."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def cached_json(path, url, max_age):
     """max_age 0: always asks the site (the cached copy is used only if that fails)."""
     if max_age and os.path.exists(path) and time.time() - os.path.getmtime(path) < max_age:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        data = read_json(path)
+        if data is not None:
+            return data
     try:
         data = request_json(url)
     except Exception:
-        if os.path.exists(path):  # stale cache is better than nothing
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-        raise
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f)
+        data = read_json(path)  # stale cache is better than nothing
+        if data is None:
+            raise
+        return data
+    try:
+        write_json(path, data)
+    except OSError:  # e.g. another thread is writing the same file
+        pass
     return data
 
 
@@ -148,8 +167,10 @@ class Prices:
     def __init__(self, league):
         self.league = league
         self.loaded_at = 0.0
+        self.full_at = 0.0  # the last load of every category, not only Currency
         self.by_id = {}  # trade currency id -> divine value
         self.by_name = {}  # item name -> divine value
+        self.traded = {}  # item name -> daily volume in divine
         self.exalted_per_divine = None
         self.chaos_per_divine = None
         self.rates = []  # Currency category: (name, divine value, 7-day change %, daily volume in divine)
@@ -159,7 +180,7 @@ class Prices:
         return request_json(f"{NINJA_API}?{q}")
 
     def refresh(self, everything=False):
-        if time.time() - self.loaded_at < 1800 and (self.by_name or not everything):
+        if time.time() - (self.full_at if everything else self.loaded_at) < 1800:
             return
         kinds = NINJA_TYPES if everything else ["Currency"]
         for kind in kinds:
@@ -181,10 +202,13 @@ class Prices:
                         rates.append((names[line["id"]], value, change, line.get("volumePrimaryValue") or 0))
                 if line["id"] in names:
                     self.by_name[names[line["id"]]] = value
+                    self.traded[names[line["id"]]] = line.get("volumePrimaryValue") or 0
             if kind == "Currency":
                 self.rates = rates
         self.by_id.setdefault("divine", 1.0)
         self.loaded_at = time.time()
+        if everything:
+            self.full_at = self.loaded_at
 
     def to_exalted(self, amount, currency):
         value = self.by_id.get(currency)
