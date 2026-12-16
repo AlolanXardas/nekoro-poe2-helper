@@ -107,9 +107,10 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
   (*Nekoro*, *NeverSink* or *PoE*, which looks like the game without a filter) and change what you like in it: colours
   (text, background, border), text size and sound (the game's own, or an mp3 or wav file) for each group of items. One
   volume sets all sounds. Items and stacks worth a lot are highlighted by their poe.ninja price at the moment you
-  save; chosen items or item classes can always be shown or hidden, normal, magic or rare equipment can be hidden, and
-  hidden items can be shown in small text instead. Your other filters are not touched. In game, pick one in Options >
-  Game > Item Filter, and press the reload button there after every change.
+  save; chosen items or item classes can always be shown or hidden, normal, magic or rare equipment can be hidden (if
+  you like, except pieces with quality or sockets), and hidden items can be shown in small text instead. Your other
+  filters are not touched. In game, pick one in Options > Game > Item Filter, and press the reload button there after
+  every change.
 - **Discord status** (off by default, turn it on in Settings). Shows *Playing Path of Exile 2*, your
   class or ascendancy with its picture, level, and area (act, map, hideout). Your character name and
   your account name (so friends can add you) are shown only if you turn them on in Settings, after

@@ -407,10 +407,11 @@ def price_blocks(values, high, mid, names, looks):
     return "".join(out)
 
 
-def build(source, looks=None, show_hidden=False, volume=100, own="", hidden=()):
+def build(source, looks=None, show_hidden=False, volume=100, own="", hidden=(), keep=False):
     """The filter text with the groups' looks ({group key: look}, see restyle), hidden items shown small, every sound at
     `volume` percent, and the program's own blocks (`own`) first: the game takes the first block that fits an item.
-    `hidden`: keys of HIDEABLE, equipment of these rarities is hidden like what NeverSink hides."""
+    `hidden`: keys of HIDEABLE, equipment of these rarities is hidden like what NeverSink hides; with `keep` not what has
+    quality or sockets: that stays as without `hidden`, in the look of its own group."""
     looks = clean_looks(looks)
     hidden = [rarity for key, rarity in HIDEABLE if key in hidden]
     classes = equipment(source)
@@ -439,7 +440,13 @@ def build(source, looks=None, show_hidden=False, volume=100, own="", hidden=()):
         if key in (*EQUIPMENT, "small"):
             for rarity in hidden:
                 part, others = only(body, rarity, classes)
+                if part and keep and key == "quality":
+                    continue
                 if part:
+                    if keep:  # asked for like NeverSink does; what 0 means for items that cannot have any is not known
+                        for line in ("\tQuality >= 1\n", "\tSockets > 0\n"):
+                            out.append(f"{kind}{head}\n{set_sound(line + part, {}, volume)}" if key == "small" else
+                                       styled("quality", head, line + part))
                     out.append(shrunk(head, part) if show_hidden else hide(head, part))
                 if not others and rarity in left:
                     left.remove(rarity)
@@ -471,13 +478,13 @@ def version():
     return _read("version.txt").strip()
 
 
-def make(looks=None, show_hidden=False, volume=100, own="", hidden=()):
+def make(looks=None, show_hidden=False, volume=100, own="", hidden=(), keep=False):
     """Every strictness version: {file name: text}, each with a note on where it comes from and NeverSink's licence."""
     licence = "\n".join(("# " + line).rstrip() for line in _read("LICENSE").strip().splitlines())
     return {name + ".filter": f"{MARK}: saving there again replaces this file.\n"
                               f"# Based on NeverSink's filter for Path of Exile 2, version {version()}, {label}, changed "
                               f"by the program.\n#\n{licence}\n\n"
-                              + build(_read(source + ".filter"), looks, show_hidden, volume, own, hidden)
+                              + build(_read(source + ".filter"), looks, show_hidden, volume, own, hidden, keep)
             for source, label, name in VERSIONS}
 
 

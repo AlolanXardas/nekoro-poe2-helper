@@ -210,8 +210,9 @@ FILTER_HELP = (
     "Change: colours, text size and sound of a group. Default = as in the preset. What a preset does not set stays as "
     "NeverSink made it (it differs within a group: better items stand out more); if that text could not be read on your "
     "background, it turns black or white.\n"
-    "Hide equipment: hides it like other hidden items, so it is shown in small text when that is ticked. That includes "
-    "equipment with quality or sockets, but not special equipment or what you always show.\n"
+    "Hide equipment: hides it like other hidden items, so it is shown in small text when that is ticked. Special "
+    "equipment and what you always show stay, and with the box below also what has quality or sockets (unless the "
+    "strictness version hides it anyway).\n"
     "Sounds 1 to 16 are the game's own and can be heard only there. An own file (mp3 or wav) is copied into the filter "
     "folder. 100% is as loud as NeverSink's filter; the game's own item filter volume comes on top of it.\n"
     "Prices: everything on the currency exchange (currency, runes, omens, essences, uncut and lineage gems...), also "
@@ -311,6 +312,7 @@ DEFAULT_CONFIG = {
     # "size": 1-45, "sound": "none", 1-16 or a file, "volume": percent}}}
     "filter_presets": {},
     "filter_hide": [],  # equipment rarities hidden too, keys of lootfilter.HIDEABLE
+    "filter_keep_quality": False,  # but not those with quality or sockets
     "filter_prices": True,  # items worth at least these are highlighted (poe.ninja prices when the filter is saved)
     "filter_price_high": [1, "div"],
     "filter_price_mid": [20, "ex"],
@@ -2170,6 +2172,9 @@ class LootFilterView:
             on = tk.BooleanVar(value=key in self._hidden())
             tk.Checkbutton(line, text=label, variable=on, command=lambda k=key, on=on: self._hide(k, on.get()),
                            **check_style(BG)).pack(side="left", padx=(0, 8))
+        keep = tk.BooleanVar(value=bool(self.app.config.get("filter_keep_quality")))
+        tk.Checkbutton(body, text="Do not hide equipment with quality or sockets", variable=keep, anchor="w",
+                       command=lambda: self._change("filter_keep_quality", keep.get()), **check_style(BG)).pack(fill="x")
         self.price_box = self._option(body, "Highlight valuable items by poe.ninja prices", "filter_prices",
                                       ("price_high", "price_mid"))
         for i, key in enumerate(("price_high", "price_mid")):
@@ -2697,7 +2702,7 @@ class LootFilterView:
                 note = f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
             sounds = {look["sound"] for look in looks.values() if isinstance(look.get("sound"), str)} - {"none"}
             folder = lootfilter.save(lootfilter.make(looks, bool(self.app.config.get("filter_small")), self._volume(), own,
-                                                     self._hidden()),
+                                                     self._hidden(), bool(self.app.config.get("filter_keep_quality"))),
                                      sounds=sorted(sounds))
         except (lootfilter.FilterError, OSError) as e:
             log.warning("Loot filters not saved: %s", e)

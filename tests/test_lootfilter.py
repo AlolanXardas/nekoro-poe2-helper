@@ -95,57 +95,86 @@ assert sounds["small"] == {"PlayAlertSound 3 60"} and "PlayAlertSound 3 300" in 
 assert 'CustomAlertSoundOptional "Nekoro Za_ drop_.mp3" 60' in " ".join(sounds["waystones"])
 
 # hidden rarities: what the game would do with plain items (a condition the test does not know counts as not met)
-def drop(blocks, rarity, item_class, base, area):
-    """(Show or Hide, head, is it small) of the first block that fits."""
-    for kind, head, body in blocks:
-        if lf.is_decorator(body):
+KNOWN = {"Rarity", "Class", "BaseType", "AreaLevel", "Quality", "Sockets"}
+SIGNS = {">=": int.__ge__, "<=": int.__le__, ">": int.__gt__, "<": int.__lt__, "==": int.__eq__}
+
+
+def rules(text):
+    """The blocks as [(Show or Hide, head, is it small, [(condition, value or (sign, number) or (exact, names))])]."""
+    out = []
+    for kind, head, body in blocks_of(text):
+        lines = [l.partition(" ")[::2] for l in conditions(body) if not l.startswith("#")]
+        if lf.is_decorator(body) or not {name for name, _ in lines} <= KNOWN:
             continue
-        for line in conditions(body):
-            name, _, rest = line.partition(" ")
-            names = re.findall(r'"([^"]+)"', rest)
-            if name == "#" or name.startswith("#"):
-                continue
-            if name == "Rarity" and re.fullmatch(r"[A-Za-z ]+", rest):
-                fits = rarity in rest.split()
-            elif name in ("Class", "BaseType") and names:
-                value = item_class if name == "Class" else base
-                fits = value in names if rest.startswith("==") else any(n in value for n in names)
-            elif name == "AreaLevel":
-                sign, number = rest.split()
-                fits = {">=": area >= int(number), "<=": area <= int(number), ">": area > int(number), "<": area < int(number),
-                        "==": area == int(number)}[sign]
+        parsed = []
+        for name, rest in lines:
+            if name == "Rarity":
+                assert re.fullmatch(r"(Normal|Magic|Rare|Unique| )+", rest), rest
+                parsed.append((name, rest.split()))
+            elif name in ("Class", "BaseType"):
+                parsed.append((name, (rest.startswith("=="), set(re.findall(r'"([^"]+)"', rest)))))
             else:
-                fits = False
+                sign, number = rest.split() if " " in rest else ("==", rest)
+                parsed.append((name, (SIGNS[sign], int(number))))
+        out.append((kind, head, lf._get(body, "SetFontSize") == (lf.SMALL_SIZE,), parsed))
+    return out
+
+
+def drop(blocks, rarity, item_class, base, area, quality=0, sockets=0):
+    """(Show or Hide, head, is it small) of the first block that fits."""
+    item = {"Rarity": rarity, "Class": item_class, "BaseType": base, "AreaLevel": area, "Quality": quality,
+            "Sockets": sockets}
+    for kind, head, is_small, lines in blocks:
+        for name, wanted in lines:
+            value = item[name]
+            if name == "Rarity":
+                fits = value in wanted
+            elif name in ("Class", "BaseType"):
+                fits = value in wanted[1] if wanted[0] else any(n in value for n in wanted[1])
+            else:
+                fits = wanted[0](value, wanted[1])
             if not fits:
                 break
         else:
-            return kind, head, lf._get(body, "SetFontSize") == (lf.SMALL_SIZE,)
+            return kind, head, is_small
     return None
 
 ITEMS = [("Boots", "Rawhide Boots"), ("Rings", "Sapphire Ring"), ("Bows", "Crude Bow"), ("Body Armours", "Rusted Cuirass"),
          ("Wands", "Withered Wand"), ("Belts", "Rawhide Belt")]
 OTHER = [("Charms", "Ruby Charm"), ("Life Flasks", "Lesser Life Flask"), ("Waystones", "Waystone (Tier 15)"),
          ("Jewels", "Ruby")]
+seen = Counter()
 for name, *_ in lf.VERSIONS:
     source = lf._read(name + ".filter")
-    assert lf.build(source, volume=100, hidden=["x"]) == source
+    assert lf.build(source, volume=100, hidden=["x"], keep=True) == source
+    heads = {head: lf.group_of(kind, head, body) for kind, head, body in blocks_of(source)}
     for small in (False, True):
-        plain = blocks_of(lf.build(source, None, small))
-        colored = blocks_of(lf.build(source, {"normal": FULL, "magic": {"size": 20}}, small))
+        plain = rules(lf.build(source, None, small))
+        colored = rules(lf.build(source, {"normal": FULL, "magic": {"size": 20}}, small))
         for hidden in (["normal"], ["magic"], ["normal", "magic", "rares"]):
             words = [w for k, w in lf.HIDEABLE if k in hidden]
-            out = blocks_of(lf.build(source, None, small, hidden=hidden))
+            out = rules(lf.build(source, None, small, hidden=hidden))
+            kept = rules(lf.build(source, None, small, hidden=hidden, keep=True))
             for area in (1, 20, 60, 66, 80):
                 for rarity in ("Normal", "Magic", "Rare", "Unique"):
                     for item in ITEMS + OTHER:
                         was, now = drop(plain, rarity, *item, area), drop(out, rarity, *item, area)
                         assert drop(colored, rarity, *item, area)[:2] == was[:2]
+                        assert drop(kept, rarity, *item, area) == now
+                        for more in ((5, 0), (15, 0), (0, 1), (15, 1)):  # quality, sockets
+                            was_more = drop(plain, rarity, *item, area, *more)
+                            assert drop(kept, rarity, *item, area, *more) == was_more
+                            if item in ITEMS and rarity in words:
+                                seen[name, was_more[0] == "Show" and not was_more[2]] += 1
                         if item in ITEMS and rarity in words:
-                            special = lf.group_of(*next(b for b in plain if b[1] == was[1])) in ("special", "top")
+                            special = heads[was[1]] in ("special", "top")
                             gone = now[0] == "Show" and now[2] if small else now[0] == "Hide"  # like other hidden items
                             assert gone or special and now == was, (name, small, hidden, rarity, item, area, now)
                         else:
                             assert now == was, (name, small, hidden, rarity, item, area, was, now)
+
+print("with quality or sockets, shown in full:",
+      {n: f"{seen[n, True] / (seen[n, True] + seen[n, False]):.0%}" for n, *_ in lf.VERSIONS})
 
 # presets: the user's changes on top of a ready look, kept apart from it
 nekoro = lf.built_in("nekoro")
