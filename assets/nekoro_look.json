@@ -1,0 +1,104 @@
+{
+ "sockets": {
+  "text": "#ffffff",
+  "back": "#5a1e96",
+  "border": "#d9a6ff"
+ },
+ "uniques": {
+  "text": "#ffffff",
+  "back": "#c2188f",
+  "border": "#ffffff"
+ },
+ "uniques_low": {
+  "text": "#ff8ad8",
+  "back": "#2a0a24",
+  "border": "#ff8ad8"
+ },
+ "waystones": {
+  "text": "#000000",
+  "back": "#ffffff",
+  "border": "#8a00e6"
+ },
+ "waystones_low": {
+  "text": "#ffffff",
+  "back": "#1a0d26",
+  "border": "#b98cff"
+ },
+ "fragments": {
+  "text": "#000000",
+  "back": "#ff8ae2",
+  "border": "#000000"
+ },
+ "gems": {
+  "text": "#d9a6ff",
+  "back": "#14081f",
+  "border": "#d9a6ff"
+ },
+ "jewels": {
+  "text": "#ff9ff0",
+  "back": "#3c0077",
+  "border": "#ff9ff0"
+ },
+ "special": {
+  "text": "#ffffff",
+  "back": "#000000",
+  "border": "#ff4fd8"
+ },
+ "flasks": {
+  "text": "#d9a6ff",
+  "back": "#2b1440",
+  "border": "#7a52a8"
+ },
+ "materials": {
+  "text": "#000000",
+  "back": "#c9a0ff",
+  "border": "#000000"
+ },
+ "always": {
+  "text": "#000000",
+  "back": "#ffffff",
+  "border": "#ff4fd8"
+ },
+ "rares": {
+  "text": "#f0c8ff",
+  "size": 25
+ },
+ "magic": {
+  "text": "#c08cff",
+  "size": 22
+ },
+ "normal": {
+  "text": "#ffffff",
+  "size": 18
+ },
+ "top": {
+  "text": "#b900b5",
+  "back": "#fabbff",
+  "size": 45
+ },
+ "small": {
+  "text": "#8000ff",
+  "back": "#000000",
+  "border": "#8000ff",
+  "size": 18
+ },
+ "price_high": {
+  "text": "#7300ff",
+  "back": "#e6caff"
+ },
+ "price_mid": {
+  "text": "#e0bbff",
+  "back": "#8a00e6"
+ },
+ "currency": {
+  "text": "#ffae17",
+  "back": "#3c0077"
+ },
+ "currency_low": {
+  "text": "#ffa824"
+ },
+ "quality": {
+  "border": "#ff4fd8",
+  "text": "#ebaeff"
+ }
+}

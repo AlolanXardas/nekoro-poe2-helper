@@ -1,6 +1,7 @@
 """Loot filter: NeverSink's filter (assets/filters, MIT licence) with the user's own look for each group of items, saved
 in all its strictness versions into the game's filter folder. Only text files: the game loads a filter in its options."""
 import ctypes
+import json
 import math
 import os
 import re
@@ -8,6 +9,7 @@ import shutil
 import uuid
 
 FILES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "filters")
+NEKORO_LOOK = os.path.join(os.path.dirname(FILES), "nekoro_look.json")  # made by tools/save_nekoro_look.py
 MARK = "# Made with Nekoro PoE2 Helper"  # first line of every file saved here
 # NeverSink's file, its name there, the name in the game's list (which cuts off names longer than about 18 letters)
 VERSIONS = [("0-soft", "Soft", "Nekoro 1 Soft"), ("1-regular", "Regular", "Nekoro 2 Regular"),
@@ -15,6 +17,14 @@ VERSIONS = [("0-soft", "Soft", "Nekoro 1 Soft"), ("1-regular", "Regular", "Nekor
             ("4-very-strict", "Very strict", "Nekoro 5 Very strict"),
             ("5-uber-strict", "Uber strict", "Nekoro 6 Uber strict"),
             ("6-uber-plus-strict", "Uber plus strict", "Nekoro 7 Uber plus")]
+# each preset is a set of looks the user can change
+PRESETS = [("nekoro", "Nekoro"), ("neversink", "NeverSink"), ("poe", "PoE")]
+GAME = "game"  # a colour or size in the preset "poe": left to the game, which draws items as it does without a filter
+GAME_SIZE = 32
+# the game's own text colour of a group (for the example labels; a mixed group has several)
+GAME_TEXT = {"rares": "#ffff77", "magic": "#8888ff", "flasks": "#8888ff", "jewels": "#8888ff", "uniques": "#af6025",
+             "uniques_low": "#af6025", "gems": "#1ba29b"} | dict.fromkeys(
+    ("top", "currency", "currency_low", "sockets", "materials", "price_high", "price_mid"), "#aa9e82")
 DARK = (20, 20, 20)  # about what the game puts behind a label without a colour of its own
 SMALL_SIZE, SMALL_ALPHA = 28, 180  # hidden items shown instead: smaller than the rest (32-45), still readable
 SIZES = (18, 22, 25, 28, 32, 35, 38, 40, 42, 45)  # offered; the game takes 1 to 45
@@ -32,8 +42,10 @@ GROUPS = [
     ("gems", "Gems", ("#14f0f0", None, "#14f0f0", 42)),
     ("jewels", "Jewels", ("#dcdc00", "#4b4b00", "#dcdc00", 42)),
     ("special", "Special equipment", ("#00f0be", "#004b1e", "#00f0be", 42)),
+    ("quality", "Equipment with quality or sockets", ("#c8c8c8", None, "#b4b4b4", 38)),
     ("rares", "Rare equipment", ("#ffff77", "#141400", None, 40)),
-    ("normal", "Normal and magic equipment", ("#8888ff", None, None, 38)),
+    ("magic", "Magic equipment", ("#8888ff", None, None, 38)),
+    ("normal", "Normal equipment", ("#c8c8c8", None, None, 38)),
     ("flasks", "Flasks and charms", ("#8888ff", "#0a3c28", "#646464", 40)),
     ("materials", "Verisium, metals, hides", ("#000000", "#4682e1", "#000000", 42)),
     ("gold", "Gold", ("#ffffff", None, "#ffffff", 40)),
@@ -58,13 +70,16 @@ RARITIES = [("any", "Any rarity", ""), ("nmr", "Normal, magic, rare", "Normal Ma
             ("rare", "Rare", "Rare"), ("unique", "Unique", "Unique")]
 NO_RARITY = {"Augment", "Expedition Logbook", "Incubators", "Omen", "Pinnacle Keys", "Skill Gems",
              "Stackable Currency", "Support Gems", "Vault Keys", "Wombgifts"}  # item classes without rarities
+HIDEABLE = [("normal", "Normal"), ("magic", "Magic"), ("rares", "Rare")]  # group of equipment, its rarity in the filter
+EQUIPMENT = ("normal", "magic", "rares", "quality")  # groups whose items of a rarity can be hidden
 NOT_OFFERED = {"Quest Items", "Instance Local Items"}
 UNCUT_RE = re.compile(r"(Uncut \w+ Gem) \(Level (\d+)\)")  # poe.ninja's name; the filter asks for GemLevel
 # the filter's own $type names (the longest match counts) -> group
 TYPES = {"currency": "currency", "specialcurrency": "currency", "sockets": "sockets", "uniques": "uniques",
          "waystones": "waystones", "fragments": "fragments", "maplike": "fragments", "miscmapitemsextra": "fragments",
          "currency->splinter": "fragments", "gems": "gems", "jewels": "jewels", "rr": "rares",
-         "leveling->rare": "rares", "ut->rare": "rares", "rare->salvagable": "rares", "ut->magic": "normal",
+         "leveling->rare": "rares", "ut->rare": "rares", "rare->salvagable": "quality",
+         "endgame->salvagable": "quality", "leveling->salvagable": "quality", "ut->magic": "magic",
          "endgame": "normal", "leveling": "normal", "endgame->flasks": "flasks", "endgame->charms": "flasks",
          "leveling->flasks": "flasks", "leveling->charms": "flasks", "exoticbases": "special", "exotic": "special",
          "exoticmods": "special", "chancing": "special", "endgame->normalcraft->economy": "special",
@@ -152,14 +167,33 @@ def group_of(kind, head, body):
     if not names:
         return None
     key = TYPES[max(names, key=len)]
+    if key == "normal" and rarities(body) == ["Magic"]:  # blocks for both rarities count as normal, see build
+        return "magic"
     back = _solid(_get(body, "SetBackgroundColor"))
     return key if key not in CHEAP or back and max(back) >= 150 else CHEAP[key]
 
 
+def rarities(body):
+    """The rarities a block asks for; empty when it does not ask."""
+    m = re.search(r"^[ \t]+Rarity ((?:\w+ ?)+)$", body, re.M)
+    return m.group(1).split() if m else []
+
+
+def with_rarity(body, rarity):
+    """The block for these rarities only."""
+    if rarities(body):
+        return re.sub(r"^[ \t]+Rarity [^\n]*", f"\tRarity {rarity}", body, count=1, flags=re.M)
+    return f"\tRarity {rarity}\n{body}"
+
+
 def restyle(body, look, usual_text=(200, 200, 200)):
     """A block in the user's look: {"text", "back", "border": "#rrggbb" ("none" for no background or border),
-    "size": 1-45}, each optional. What is not chosen stays, except a text that cannot be read on the new background,
-    and a border in the colour of the text, which goes with it. What the block matches never changes."""
+    "size": 1-45}, each optional, or GAME: the game's own. What is not chosen stays, except a text that cannot be read on the
+    new background, and a border in the colour of the text, which goes with it. What the block matches never changes."""
+    for part, name in (*PARTS.items(), ("size", "SetFontSize")):
+        if look.get(part) == GAME:
+            body = re.sub(rf"^[ \t]+{name}[ \t][^\n]*\n", "", body, flags=re.M)
+    look = {part: value for part, value in look.items() if value != GAME}
     text, border = _get(body, "SetTextColor"), _get(body, "SetBorderColor")
     back, new_text = look.get("back"), None
     if back:
@@ -213,6 +247,32 @@ def small(body, look=None):
     return restyle(body, look or {})
 
 
+def equipment(source):
+    """The item classes NeverSink hides as rare equipment: no flasks, charms, jewels or waystones."""
+    m = re.search(r"^Hide [^\n]*\$type->hidelayer \$tier->raresendgame\b[^\n]*\n(?:[ \t]+[^\n]*\n)*?[ \t]+Class == ([^\n]*)",
+                  source, re.M)
+    return re.findall(r'"([^"]+)"', m.group(1)) if m else []
+
+
+def only(body, rarity, classes):
+    """(the block for its items of this rarity and these item classes, or "" for none; does it match other classes too)."""
+    m = re.search(r"^[ \t]+Class (==)?([^\n]*)\n", body, re.M)
+    named = re.findall(r'"([^"]+)"', m.group(2)) if m else []
+    kept = [c for c in classes if not m or (c in named if m.group(1) else any(n in c for n in named))]
+    if not kept or rarities(body) and rarity not in rarities(body):
+        return "", True
+    if m:
+        body = body[:m.start()] + body[m.end():]
+    line = "\tClass == " + " ".join(f'"{c}"' for c in kept) + "\n"
+    return line + with_rarity(body, rarity), not (m and m.group(1) and set(named) <= set(classes))
+
+
+def hide(head, body):
+    """A Hide block with the conditions of this one."""
+    lines = [l for l in body.splitlines() if l.split() and l.split()[0] not in (*ACTIONS, "SetTextColor")]
+    return f"Hide{head}\n" + "\n".join(lines) + "\n"
+
+
 def clean_looks(looks):
     """The looks from config.json with everything that is not a known group, part, colour or size left out."""
     out = {}
@@ -220,7 +280,10 @@ def clean_looks(looks):
         if key not in LOOKS or not isinstance(look, dict):
             continue
         kept = {part: look[part] for part in PARTS if isinstance(look.get(part), str)
-                and (re.fullmatch("#[0-9a-f]{6}", look[part]) or look[part] == "none" and part != "text")}
+                and (re.fullmatch("#[0-9a-f]{6}", look[part]) or look[part] == GAME
+                     or look[part] == "none" and part != "text")}
+        if look.get("size") == GAME:
+            kept["size"] = GAME
         for part, high in (("size", 45), ("volume", 100)):
             if type(look.get(part)) is int and 1 <= look[part] <= high:
                 kept[part] = look[part]
@@ -233,6 +296,32 @@ def clean_looks(looks):
     return out
 
 
+def built_in(preset):
+    """The looks a preset has before the user changes anything."""
+    if preset == "poe":  # items shown small instead of hidden stay small
+        return {key: dict.fromkeys((*PARTS, "size"), GAME) for key in LOOKS if key != "small"}
+    if preset != "nekoro":
+        return {}
+    with open(NEKORO_LOOK, encoding="utf-8") as f:
+        return clean_looks(json.load(f))
+
+
+def changes(preset, looks):
+    """What the user changed in a preset (`looks` from config.json), without what equals the preset itself."""
+    base = built_in(preset)
+    out = {key: {part: v for part, v in look.items() if base.get(key, {}).get(part) != v}
+           for key, look in clean_looks(looks).items()}
+    return {key: look for key, look in out.items() if look}
+
+
+def preset_looks(preset, looks):
+    """The preset with the user's changes."""
+    out = built_in(preset)
+    for key, look in changes(preset, looks).items():
+        out[key] = {**out.get(key, {}), **look}
+    return out
+
+
 def preview(key, look):
     """How the group's usual label looks with this look: (text, background, border, size); None: see-through."""
     text, back, border, size = LOOKS[key]
@@ -240,9 +329,14 @@ def preview(key, look):
     for name, color in (("SetBackgroundColor", back), ("SetBorderColor", border)):
         if color:
             body += f"\t{name} {' '.join(map(str, rgb(color)))}\n"
-    body = restyle(body, look)
-    colors = [_solid(_get(body, name)) for name in PARTS.values()]
-    return (*("#%02x%02x%02x" % c if c else None for c in colors), _get(body, "SetFontSize")[0])
+    body = restyle(body, look, usual_text(key, look))
+    colors = ["#%02x%02x%02x" % c if c else None for c in (_solid(_get(body, name)) for name in PARTS.values())]
+    return (colors[0] or GAME_TEXT.get(key, "#c8c8c8"), *colors[1:], (_get(body, "SetFontSize") or (GAME_SIZE,))[0])
+
+
+def usual_text(key, look):
+    """The text colour of a block of this group that does not set one."""
+    return rgb(GAME_TEXT.get(key, "#c8c8c8") if look.get("text") == GAME else LOOKS[key][0])
 
 
 def clean_lists(lists):
@@ -273,7 +367,8 @@ def own_block(key, conditions, looks):
     body = "".join(f"\t{c}\n" for c in conditions) + f"\tSetFontSize {size}\n"
     for name, color in (("SetTextColor", text), ("SetBorderColor", border), ("SetBackgroundColor", back)):
         body += f"\t{name} {' '.join(map(str, rgb(color)))} 255\n"
-    return f"Show # Nekoro {key}\n{restyle(body + actions, looks.get(key, {}))}\n"
+    look = looks.get(key, {})
+    return f"Show # Nekoro {key}\n{restyle(body + actions, look, usual_text(key, look))}\n"
 
 
 def list_blocks(lists, looks):
@@ -312,22 +407,54 @@ def price_blocks(values, high, mid, names, looks):
     return "".join(out)
 
 
-def build(source, looks=None, show_hidden=False, volume=100, own=""):
+def build(source, looks=None, show_hidden=False, volume=100, own="", hidden=()):
     """The filter text with the groups' looks ({group key: look}, see restyle), hidden items shown small, every sound at
-    `volume` percent, and the program's own blocks (`own`) first: the game takes the first block that fits an item."""
+    `volume` percent, and the program's own blocks (`own`) first: the game takes the first block that fits an item.
+    `hidden`: keys of HIDEABLE, equipment of these rarities is hidden like what NeverSink hides."""
     looks = clean_looks(looks)
+    hidden = [rarity for key, rarity in HIDEABLE if key in hidden]
+    classes = equipment(source)
+    plain = any(GAME in look.values() for look in looks.values())
+
+    def shrunk(head, body):
+        look = looks.get("small", {})
+        return f"Show{head}\n{set_sound(small(body, look), look, volume)}"
+
+    def styled(key, head, body):
+        look = looks.get(key, {})
+        if look:
+            body = restyle(body, look, usual_text(key, look))
+        return f"Show{head}\n{set_sound(body, look, volume)}"
 
     def change(m):
         kind, head, body = m.groups()
         key = group_of(kind, head, body)
-        look = looks.get(key, {})
+        if key is None:
+            if plain and is_decorator(body):  # or its colours would stay on the items the game is to draw
+                body = restyle(body, dict.fromkeys((*PARTS, "size"), GAME))
+            return f"{kind}{head}\n{set_sound(body, {}, volume)}"
+        if key == "small" and show_hidden:
+            return shrunk(head, body)
+        out, left = [], rarities(body)
+        if key in (*EQUIPMENT, "small"):
+            for rarity in hidden:
+                part, others = only(body, rarity, classes)
+                if part:
+                    out.append(shrunk(head, part) if show_hidden else hide(head, part))
+                if not others and rarity in left:
+                    left.remove(rarity)
         if key == "small":
-            if not show_hidden:
-                return m.group()
-            kind, body = "Show", small(body, look)
-        elif look:
-            body = restyle(body, look, rgb(LOOKS[key][0]))
-        return f"{kind}{head}\n{set_sound(body, look, volume)}"
+            return "\n".join([*out, m.group()])
+        if not left and rarities(body):  # all of it is hidden
+            return "\n".join(out)
+        if key == "normal" and left == ["Normal", "Magic"] and (looks.get("normal") or looks.get("magic")):
+            out += [styled(k, head, with_rarity(body, r)) for k, r in HIDEABLE[:2]]
+        else:
+            if left != rarities(body):
+                body = with_rarity(body, " ".join(left))
+                key = "magic" if key == "normal" and left == ["Magic"] else key
+            out.append(styled(key, head, body))
+        return "\n".join(out)
 
     if own:
         own = BLOCK.sub(lambda m: f"{m.group(1)}{m.group(2)}\n" + set_sound(
@@ -344,13 +471,13 @@ def version():
     return _read("version.txt").strip()
 
 
-def make(looks=None, show_hidden=False, volume=100, own=""):
+def make(looks=None, show_hidden=False, volume=100, own="", hidden=()):
     """Every strictness version: {file name: text}, each with a note on where it comes from and NeverSink's licence."""
     licence = "\n".join(("# " + line).rstrip() for line in _read("LICENSE").strip().splitlines())
     return {name + ".filter": f"{MARK}: saving there again replaces this file.\n"
                               f"# Based on NeverSink's filter for Path of Exile 2, version {version()}, {label}, changed "
                               f"by the program.\n#\n{licence}\n\n"
-                              + build(_read(source + ".filter"), looks, show_hidden, volume, own)
+                              + build(_read(source + ".filter"), looks, show_hidden, volume, own, hidden)
             for source, label, name in VERSIONS}
 
 

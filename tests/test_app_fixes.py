@@ -95,4 +95,14 @@ with tempfile.TemporaryDirectory() as folder:
         assert len(opened) == (0 if letter else 1)
     assert not errors, errors
     app.root.destroy()
+
+# 1.2.0 settings of the loot filter: its looks become changes to the preset "neversink", nobody gets another look than before
+with tempfile.TemporaryDirectory() as folder:
+    path = os.path.join(folder, "config.json")
+    for old, preset, kept in (({"normal": {"size": 30}}, "neversink", {"neversink": dict.fromkeys(("normal", "magic", "quality"), {"size": 30})}),
+                              ({}, "neversink", {}), (None, "nekoro", {})):
+        json.dump({} if old is None else {"filter_looks": old}, open(path, "w"))
+        for _ in range(2):  # also when read again
+            config = ui.load_config(path)
+            assert (config["filter_preset"], config["filter_presets"]) == (preset, kept) and "filter_looks" not in config
 print("OK")

@@ -12,6 +12,16 @@ KEYS = [key for key, _, _ in lf.GROUPS]
 FULL = {"text": "#102030", "back": "#2060ff", "border": "#ff8800", "size": 33}
 found = Counter()
 
+
+def split(blocks):
+    """Blocks for normal and magic equipment as one block for each, the way build() writes them once they have a look."""
+    out = []
+    for kind, head, body in blocks:
+        both = lf.group_of(kind, head, body) == "normal" and lf.rarities(body) == ["Normal", "Magic"]
+        out += [(kind, head, lf.with_rarity(body, r)) for r in ("Normal", "Magic")] if both else [(kind, head, body)]
+    return out
+
+
 for name, *_ in lf.VERSIONS:
     source = lf._read(name + ".filter")
     blocks = blocks_of(source)
@@ -22,6 +32,8 @@ for name, *_ in lf.VERSIONS:
     assert used == len(re.findall(r"^[ \t]+[^\s#]", source, re.M)), name  # no rule line is outside a block
     assert lf.build(source) == source, name  # nothing chosen: NeverSink's filter as it is
 
+    whole, blocks = blocks, split(blocks)
+    groups = [lf.group_of(*b) for b in blocks]
     out = blocks_of(lf.build(source, {key: FULL for key in KEYS}, True))
     assert len(out) == len(blocks) and {k for k, _, _ in out} == {"Show"}
     for (kind, head, body), (_, new_head, new), group in zip(blocks, out, groups):
@@ -37,7 +49,8 @@ for name, *_ in lf.VERSIONS:
         if group == "small":
             assert not re.search("PlayEffect|MinimapIcon|PlayAlert", new), head
 
-    for (kind, head, body), (_, _, new), group in zip(blocks, blocks_of(lf.build(source, None, True)), groups):
+    for (kind, head, body), (_, _, new) in zip(whole, blocks_of(lf.build(source, None, True))):
+        group = lf.group_of(kind, head, body)
         assert (body != new) == (group == "small"), head  # shown instead of hidden: readable, also where it was black
         if group == "small":
             text = lf._get(new, "SetTextColor")
@@ -46,7 +59,11 @@ for name, *_ in lf.VERSIONS:
 
     for key in KEYS:  # a look changes its own group only; text stays readable on a new background
         for back in ("#ffd851", "#101060", "none"):
-            for b, (kind, _, new), group in zip(blocks, blocks_of(lf.build(source, {key: {"back": back}})), groups):
+            out = blocks_of(lf.build(source, {key: {"back": back}}))
+            before = blocks if key in ("normal", "magic") else whole
+            assert len(out) == len(before)
+            for b, (kind, _, new) in zip(before, out):
+                group = lf.group_of(*b)
                 assert (b[2] == new) or group == key, (name, key, b[1])
                 text = lf._get(new, "SetTextColor")
                 if group == key and text and kind == "Show":
@@ -70,12 +87,93 @@ assert re.sub(r"(PlayAlertSound \d+) \d+", r"\1", quiet) == re.sub(r"(PlayAlertS
 looks = {"gold": {"sound": 12, "volume": 50}, "uniques": {"sound": "none"}, "gems": {"volume": 100}, "small": {"sound": 3},
          "waystones": {"sound": "C:/x/Zażółć drop!.MP3"}}
 sounds = {key: set() for key in KEYS}
-for old, new in zip(blocks_of(source), blocks_of(lf.build(source, looks, True, 20))):
+for old, new in zip(blocks_of(source), blocks_of(lf.build(source, looks, True, 20)), strict=True):
     sounds.setdefault(lf.group_of(*old), set()).update(re.findall(r"\w+Sound\w* .*\d", new[2]) or [""])
     assert len(lf.SOUND.findall(new[2])) <= 2 and conditions(old[2]) == conditions(new[2])
 assert sounds["gold"] == {"PlayAlertSound 12 150"} and sounds["uniques"] == {""}, sounds
 assert sounds["small"] == {"PlayAlertSound 3 60"} and "PlayAlertSound 3 300" in sounds["gems"], sounds
 assert 'CustomAlertSoundOptional "Nekoro Za_ drop_.mp3" 60' in " ".join(sounds["waystones"])
+
+# hidden rarities: what the game would do with plain items (a condition the test does not know counts as not met)
+def drop(blocks, rarity, item_class, base, area):
+    """(Show or Hide, head, is it small) of the first block that fits."""
+    for kind, head, body in blocks:
+        if lf.is_decorator(body):
+            continue
+        for line in conditions(body):
+            name, _, rest = line.partition(" ")
+            names = re.findall(r'"([^"]+)"', rest)
+            if name == "#" or name.startswith("#"):
+                continue
+            if name == "Rarity" and re.fullmatch(r"[A-Za-z ]+", rest):
+                fits = rarity in rest.split()
+            elif name in ("Class", "BaseType") and names:
+                value = item_class if name == "Class" else base
+                fits = value in names if rest.startswith("==") else any(n in value for n in names)
+            elif name == "AreaLevel":
+                sign, number = rest.split()
+                fits = {">=": area >= int(number), "<=": area <= int(number), ">": area > int(number), "<": area < int(number),
+                        "==": area == int(number)}[sign]
+            else:
+                fits = False
+            if not fits:
+                break
+        else:
+            return kind, head, lf._get(body, "SetFontSize") == (lf.SMALL_SIZE,)
+    return None
+
+ITEMS = [("Boots", "Rawhide Boots"), ("Rings", "Sapphire Ring"), ("Bows", "Crude Bow"), ("Body Armours", "Rusted Cuirass"),
+         ("Wands", "Withered Wand"), ("Belts", "Rawhide Belt")]
+OTHER = [("Charms", "Ruby Charm"), ("Life Flasks", "Lesser Life Flask"), ("Waystones", "Waystone (Tier 15)"),
+         ("Jewels", "Ruby")]
+for name, *_ in lf.VERSIONS:
+    source = lf._read(name + ".filter")
+    assert lf.build(source, volume=100, hidden=["x"]) == source
+    for small in (False, True):
+        plain = blocks_of(lf.build(source, None, small))
+        colored = blocks_of(lf.build(source, {"normal": FULL, "magic": {"size": 20}}, small))
+        for hidden in (["normal"], ["magic"], ["normal", "magic", "rares"]):
+            words = [w for k, w in lf.HIDEABLE if k in hidden]
+            out = blocks_of(lf.build(source, None, small, hidden=hidden))
+            for area in (1, 20, 60, 66, 80):
+                for rarity in ("Normal", "Magic", "Rare", "Unique"):
+                    for item in ITEMS + OTHER:
+                        was, now = drop(plain, rarity, *item, area), drop(out, rarity, *item, area)
+                        assert drop(colored, rarity, *item, area)[:2] == was[:2]
+                        if item in ITEMS and rarity in words:
+                            special = lf.group_of(*next(b for b in plain if b[1] == was[1])) in ("special", "top")
+                            gone = now[0] == "Show" and now[2] if small else now[0] == "Hide"  # like other hidden items
+                            assert gone or special and now == was, (name, small, hidden, rarity, item, area, now)
+                        else:
+                            assert now == was, (name, small, hidden, rarity, item, area, was, now)
+
+# presets: the user's changes on top of a ready look, kept apart from it
+nekoro = lf.built_in("nekoro")
+assert nekoro and lf.built_in("neversink") == {} and set(nekoro) <= set(lf.LOOKS)
+assert [key for key, _ in lf.PRESETS] == ["nekoro", "neversink", "poe"]
+assert not any(isinstance(l.get("sound"), str) and l["sound"] != "none" for l in nekoro.values()), "own sound in a preset"
+text = nekoro["uniques"]["text"]
+assert lf.changes("nekoro", {"uniques": {"text": text}}) == {} == lf.changes("poe", None)
+assert lf.preset_looks("nekoro", {"uniques": {"size": 30}})["uniques"] == {**nekoro["uniques"], "size": 30}
+assert lf.preset_looks("neversink", {"uniques": {"size": 30}}) == {"uniques": {"size": 30}}
+poe = lf.built_in("poe")  # no colours or sizes in the filter at all, except of small items and items it does not know
+assert poe == lf.clean_looks(poe) and set(poe) == set(lf.LOOKS) - {"small"}
+assert lf.preview("rares", poe["rares"]) == ("#ffff77", None, None, 32)
+assert lf.preview("rares", {**poe["rares"], "back": "#ffffff"}) == ("#000000", "#ffffff", None, 32)
+for name, *_ in lf.VERSIONS:
+    source = lf._read(name + ".filter")
+    for old, (kind, head, body) in zip(split(blocks_of(source)), blocks_of(lf.build(source, poe)), strict=True):
+        assert kind == old[0] and head == old[1] and conditions(body) == conditions(old[2])
+        colored = re.search("Set(Text|Border|Background)Color|SetFontSize", body)
+        assert not colored or not lf.is_decorator(body) and lf.group_of(*old) in (None, "small"), head
+        assert re.findall("Play.*|Minimap.*", body) == re.findall("Play.*|Minimap.*", old[2])
+    own = lf.build(source, poe, own=lf.list_blocks([{"name": "Rings", "class": True, "show": True}], poe))
+    assert "Color" not in own[:own.index("\n\n")]
+assert lf.preset_looks("nekoro", {}) == nekoro == lf.clean_looks(nekoro)
+for key, look in nekoro.items():  # everything in it can be read
+    shown = lf.preview(key, look)
+    print(f"{key:15}", *shown, round(lf.contrast(lf.rgb(shown[0]), lf.rgb(shown[1]) if shown[1] else lf.DARK), 1))
+source = lf._read("1-regular.filter")
 
 # the program's own blocks: the lists, then prices; only names the game knows
 bases, classes = lf.known_names()

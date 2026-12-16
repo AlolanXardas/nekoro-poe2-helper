@@ -179,13 +179,13 @@ HELP = (
     "P = prefix, S = suffix. A rare item has up to 3 of each.\n"
     "T1 = best tier. A higher number means a weaker roll range.\n"
     "Total = all elemental resistances added up.\n"
-    "Checked by itself: T1 to T3, unless that is a weak tier of the mod\n"
+    "Ticked by itself: T1 to T3, unless that is a weak tier of the mod\n"
     "(T3 of 3 is the worst), and no minor mods such as light radius.\n"
-    "Checked mods are searched with at least the 'min' value.\n"
-    "Uncheck mods to find more listings, check more to be stricter.\n"
+    "Ticked mods are searched with at least the 'min' value.\n"
+    "Untick mods to find more listings, tick more to be stricter.\n"
     "Only instant buyout listings are counted.\n"
     "Ctrl+Alt+C in game also copies tiers, Ctrl+C does not.\n"
-    "Uniques: mods rolled in the top quarter of their range are checked,\n"
+    "Uniques: mods rolled in the top quarter of their range are ticked,\n"
     "so the price is that of copies about as good (needs Ctrl+Alt+C)."
 )
 HISTORY_HELP = (
@@ -204,8 +204,14 @@ FILTER_HELP = (
     "your other filters stay as they are. NeverSink recommends Semi-strict for beginners, and nothing above Strict while "
     "levelling.\n"
     "After every save, press the reload button next to Item Filter in the game's options.\n"
-    "Change: colours, text size and sound of a group. Default = as NeverSink made it (it differs within a group: better "
-    "items stand out more). If the default text could not be read on your background, it turns black or white.\n"
+    "Presets: Nekoro, NeverSink and PoE (items look as the game draws them). You can change all three. Each keeps its own "
+    "changes, and Default next to them takes back those of the chosen one. Save to the game uses the chosen one. Volume, "
+    "prices, lists and hiding are the same for all presets.\n"
+    "Change: colours, text size and sound of a group. Default = as in the preset. What a preset does not set stays as "
+    "NeverSink made it (it differs within a group: better items stand out more); if that text could not be read on your "
+    "background, it turns black or white.\n"
+    "Hide equipment: hides it like other hidden items, so it is shown in small text when that is ticked. That includes "
+    "equipment with quality or sockets, but not special equipment or what you always show.\n"
     "Sounds 1 to 16 are the game's own and can be heard only there. An own file (mp3 or wav) is copied into the filter "
     "folder. 100% is as loud as NeverSink's filter; the game's own item filter volume comes on top of it.\n"
     "Prices: everything on the currency exchange (currency, runes, omens, essences, uncut and lineage gems...), also "
@@ -300,9 +306,11 @@ DEFAULT_CONFIG = {
     "watch_minutes": DEFAULT_MINUTES,  # watched market searches (Saved tab) are checked this often
     "filter_small": True,  # loot filter: items it hides are shown in small text instead
     "filter_volume": lootfilter.DEFAULT_VOLUME,  # its sounds, percent of the loudest
-    # {group key of lootfilter.LOOKS: {"text", "back", "border": "#rrggbb", "size": 1-45, "sound": "none", 1-16 or a file,
-    # "volume": percent}}
-    "filter_looks": {},
+    "filter_preset": "nekoro",  # the chosen one of lootfilter.PRESETS
+    # what the user changed in each: {preset: {group key of lootfilter.LOOKS: {"text", "back", "border": "#rrggbb",
+    # "size": 1-45, "sound": "none", 1-16 or a file, "volume": percent}}}
+    "filter_presets": {},
+    "filter_hide": [],  # equipment rarities hidden too, keys of lootfilter.HIDEABLE
     "filter_prices": True,  # items worth at least these are highlighted (poe.ninja prices when the filter is saved)
     "filter_price_high": [1, "div"],
     "filter_price_mid": [20, "ex"],
@@ -351,6 +359,14 @@ def load_config(path):
         saved = {}
     config.update(saved)
     config.pop("theme", None)  # 1.1.0 test builds had named themes; the colour is "window_color" now
+    looks = config.pop("filter_looks", None)  # 1.2.0 had one set of looks, and one group for normal and magic items
+    if looks is not None and "filter_preset" not in saved:
+        looks = lootfilter.clean_looks(looks)
+        for new in ("magic", "quality"):
+            if "normal" in looks:
+                looks.setdefault(new, dict(looks["normal"]))
+        config["filter_presets"] = {"neversink": looks} if looks else {}
+        config["filter_preset"] = "neversink"
     if saved.get("far_away_px") == 700:  # the old default (until 1.1.0), lowered at the user's wish
         config["far_away_px"] = 400
         saved = {}  # written back below
@@ -2117,6 +2133,17 @@ class LootFilterView:
                              wraplength=panel.text_width)
         bar = tk.Frame(body, bg=BG)
         bar.pack(fill="x", pady=(8, 0))
+        tk.Label(bar, text="Preset", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
+        self.presets = {}
+        for key, label in lootfilter.PRESETS:
+            button = self.presets[key] = tk.Label(bar, text=label, font=FONT_S, padx=12, pady=4, cursor="hand2")
+            button.pack(side="left", padx=(0, 4))
+            button.bind("<ButtonRelease-1>", lambda e, k=key: self._choose_preset(k))
+        self.sure = False  # Default was clicked once
+        self.reset = small_button(bar, "Default", self._reset_preset, side="right")
+        self._show_preset()
+        bar = tk.Frame(body, bg=BG)
+        bar.pack(fill="x", pady=(8, 0))
         small_button(bar, "Save to the game", self._save)
         small_button(bar, "Open folder", self._open_folder)
         self.status = tk.Label(body, text="Saves all 7 strictness versions, Nekoro 1 Soft to Nekoro 7 Uber plus.", bg=BG,
@@ -2136,6 +2163,13 @@ class LootFilterView:
         labels = {key: label for key, label, _ in lootfilter.GROUPS}
         self.hidden_box = self._option(body, "Show hidden items in small text", "filter_small", ("small",))
         self._row(self.hidden_box, "small", labels["small"], row_color(0))
+        line = tk.Frame(body, bg=BG)
+        line.pack(fill="x", pady=(8, 0))
+        tk.Label(line, text="Hide equipment", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
+        for key, label in lootfilter.HIDEABLE:
+            on = tk.BooleanVar(value=key in self._hidden())
+            tk.Checkbutton(line, text=label, variable=on, command=lambda k=key, on=on: self._hide(k, on.get()),
+                           **check_style(BG)).pack(side="left", padx=(0, 8))
         self.price_box = self._option(body, "Highlight valuable items by poe.ninja prices", "filter_prices",
                                       ("price_high", "price_mid"))
         for i, key in enumerate(("price_high", "price_mid")):
@@ -2179,8 +2213,65 @@ class LootFilterView:
         pass
 
     # looks ---------------------------------------------------------------------
+    def _preset(self):
+        chosen = self.app.config.get("filter_preset")
+        return chosen if chosen in dict(lootfilter.PRESETS) else "nekoro"
+
+    def _changes(self):
+        """What the user changed in the chosen preset."""
+        saved = self.app.config.get("filter_presets")
+        return lootfilter.changes(self._preset(), saved.get(self._preset()) if isinstance(saved, dict) else None)
+
     def _looks(self):
-        return lootfilter.clean_looks(self.app.config.get("filter_looks"))
+        return lootfilter.preset_looks(self._preset(), self._changes())
+
+    def _set_changes(self, looks):
+        saved = self.app.config.get("filter_presets")
+        self._change("filter_presets", {**(saved if isinstance(saved, dict) else {}), self._preset(): looks})
+        self._show_preset()
+
+    def _show_preset(self):
+        for key, button in self.presets.items():
+            on = key == self._preset()
+            button.config(bg=ACCENT if on else PANEL, fg=BG if on else FG)
+        self.sure = False
+        self.reset.config(text="Default", fg=FG if self._changes() else DIM)
+
+    def _choose_preset(self, key):
+        if key == self._preset():
+            return
+        if self.editor is not None:
+            self._close_editor()
+        self._change("filter_preset", key)
+        self._show_all()
+
+    def _reset_preset(self):
+        name = dict(lootfilter.PRESETS)[self._preset()]
+        self._typed_all()  # a colour still being typed is a change too
+        if not self._changes():
+            self.status.config(text=f"{name} is at its default already.", fg=DIM)
+            return
+        if not self.sure:  # the first click asks
+            self.sure = True
+            self.reset.config(text=f"Reset {name}?", fg=WARN)
+            return
+        if self.editor is not None:
+            self._close_editor()
+        self._set_changes({})
+        self._show_all()
+
+    def _show_all(self):
+        self._show_preset()
+        for key in self.rows:
+            self._show(key)
+        self.panel.relayout()
+
+    def _hidden(self):
+        saved = self.app.config.get("filter_hide")
+        return [key for key, _ in lootfilter.HIDEABLE if key in (saved if isinstance(saved, list) else ())]
+
+    def _hide(self, key, on):
+        self._change("filter_hide", [k for k, _ in lootfilter.HIDEABLE if (on if k == key else k in self._hidden())])
 
     def _change(self, key, value):
         self.app.set_config(key, value)
@@ -2456,12 +2547,14 @@ class LootFilterView:
                                                                                               padx=(6, 0))
         r = len(self.PARTS)
         tk.Label(grid, text="Size", bg=color, fg=FG, font=FONT_S, anchor="w").grid(row=r, column=0, sticky="w")
-        look = self._looks().get(key, {})
+        look = self._changes().get(key, {})
+        base = lootfilter.built_in(self._preset()).get(key, {})
         size, current = tk.StringVar(), look.get("size")
         menu = tk.OptionMenu(grid, size, "")
         style_menu(menu)
         menu.grid(row=r, column=1, columnspan=2, sticky="w", pady=2)
-        default = f"Default ({lootfilter.SMALL_SIZE})" if key == "small" else "Default"
+        default = base.get("size", lootfilter.SMALL_SIZE if key == "small" else None)
+        default = f"Default ({default})" if type(default) is int else "Default"
         sizes = sorted({*lootfilter.SIZES, *([current] if current else [])})
         SettingsView._fill(self, menu, size, [(default, None)] + [(str(n), n) for n in sizes], current,
                            lambda n: self._set("size", n))
@@ -2472,7 +2565,9 @@ class LootFilterView:
         menu = tk.OptionMenu(box, sound, "")
         style_menu(menu)
         menu.pack(side="left")
-        options = [("Default", None), ("None", "none")] + [(f"Sound {n}", n) for n in lootfilter.SOUNDS]
+        default = base.get("sound")
+        default = {None: "Default", "none": "Default (None)"}.get(default, f"Default (Sound {default})")
+        options = [(default, None), ("None", "none")] + [(f"Sound {n}", n) for n in lootfilter.SOUNDS]
         if isinstance(current, str) and current != "none":
             options.append((os.path.basename(current), current))
         SettingsView._fill(self, menu, sound, options + [("Own file…", "file")], current, self._set_sound)
@@ -2482,7 +2577,8 @@ class LootFilterView:
         style_menu(menu)
         menu.pack(side="left")
         volumes = sorted({5, 10, 15, 20, 30, 40, 50, 75, 100, *([current] if current else [])})
-        SettingsView._fill(self, menu, volume, [("Default", None)] + [(f"{n}%", n) for n in volumes], current,
+        SettingsView._fill(self, menu, volume, [(f"Default ({base['volume']}%)" if "volume" in base else "Default", None)]
+                           + [(f"{n}%", n) for n in volumes], current,
                            lambda n: self._set("volume", n))
         for part in self.fields:
             self._show_field(part)
@@ -2490,11 +2586,11 @@ class LootFilterView:
     def _show_field(self, part):
         look, entry = self._looks().get(self.app.loot_open, {}), self.fields[part]
         entry.delete(0, "end")
-        entry.insert(0, look.get(part, "default"))
-        entry.config(fg=FG if part in look else DIM)
+        entry.insert(0, "default" if look.get(part) == lootfilter.GAME else look.get(part, "default"))
+        entry.config(fg=FG if part in self._changes().get(self.app.loot_open, {}) else DIM)
 
     def _read(self, part):
-        """(is it valid, value) of a typed colour; None = NeverSink's."""
+        """(is it valid, value) of a typed colour; None = as in the preset."""
         text = self.fields[part].get().strip().lower()
         if text in ("", "default") or text == "none" and part != "text":
             return True, "none" if text == "none" else None
@@ -2523,13 +2619,15 @@ class LootFilterView:
             self._set(part, color)
 
     def _set(self, part, value):
-        key, looks = self.app.loot_open, self._looks()
+        key, looks = self.app.loot_open, self._changes()
         look = looks.setdefault(key, {})
+        if value == lootfilter.built_in(self._preset()).get(key, {}).get(part):
+            value = None
         if look.get(part) != value:
             look.pop(part, None)
             if value is not None:
                 look[part] = value
-            self._change("filter_looks", {k: l for k, l in looks.items() if l})
+            self._set_changes({k: l for k, l in looks.items() if l})
             self._show(key)
         if part in self.fields:  # only this one: another may hold a colour still being typed
             self._show_field(part)
@@ -2539,7 +2637,7 @@ class LootFilterView:
         if value == "file":
             value = self.panel.ask_file("Sound for the loot filter", [("Sounds", "*.mp3 *.wav")])
             if not value or not self.frame.winfo_exists() or self.app.loot_open != key:
-                value = self._looks().get(key, {}).get("sound")  # cancelled: the menu shows the old one again
+                value = self._changes().get(key, {}).get("sound")  # cancelled: the menu shows the old one again
         if self.frame.winfo_exists() and self.app.loot_open == key:
             self._set("sound", value)
             self.frame.after(1, self._reopen_editor)  # the menu lists the chosen file
@@ -2598,7 +2696,8 @@ class LootFilterView:
                 own += lootfilter.price_blocks(values, high, mid, bases | lootfilter.known_names()[0], looks)
                 note = f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
             sounds = {look["sound"] for look in looks.values() if isinstance(look.get("sound"), str)} - {"none"}
-            folder = lootfilter.save(lootfilter.make(looks, bool(self.app.config.get("filter_small")), self._volume(), own),
+            folder = lootfilter.save(lootfilter.make(looks, bool(self.app.config.get("filter_small")), self._volume(), own,
+                                                     self._hidden()),
                                      sounds=sorted(sounds))
         except (lootfilter.FilterError, OSError) as e:
             log.warning("Loot filters not saved: %s", e)
@@ -3539,7 +3638,7 @@ class SettingsView:
         self.key_note.grid(row=1, column=0, columnspan=2, sticky="w")
         self._show_key()
 
-        self._section(body, "discord", "Discord status", "On or off, Steam, location, names, link buttons")
+        self._section(body, "discord", "Discord status", "On or off, Steam, area, names, link buttons")
         self.discord_on = self._check(body, 'Show "Playing Path of Exile 2" on Discord', "discord_enabled")
         self._check(body, "Use Steam for exact info", "discord_use_steam")
         line = self.last_line
@@ -3557,7 +3656,7 @@ class SettingsView:
         self.character.grid(row=0, column=1, sticky="w", pady=1)
         self.character_note = tk.Label(line, text=self.CHARACTER_LOG, bg=line.color, fg=DIM, font=FONT_S, anchor="w")
         self.character_note.grid(row=1, column=0, columnspan=2, sticky="w")
-        self._check(body, "Show the location", "discord_show_area")
+        self._check(body, "Show the area", "discord_show_area")
         self._check(body, "Show the character name", "discord_show_name")
         line = self._line(body)
         show_account = tk.BooleanVar(value=bool(self.app.config.get("discord_show_account")))
@@ -3971,7 +4070,7 @@ class PriceView:
         self.note = ""  # shown with the warnings of the next result
         if item.waystone_tier and item.rarity != "Unique":
             self.note = (f"The price of any {item.rarity.lower()} Tier {item.waystone_tier} waystone. "
-                         "Check mods to narrow the search.")
+                         "Tick mods to narrow the search.")
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
         self._header(body)
         self.help = tk.Label(body, text=HELP, bg=PANEL, fg=FG, font=FONT_S, justify="left", padx=8, pady=6)
@@ -4050,7 +4149,7 @@ class PriceView:
             tk.Label(grid, text="min", bg=BG, fg=DIM, font=FONT_S).grid(row=len(shown), column=3, sticky="e",
                                                                         padx=(0, 3))
         if any(s.roll is not None for s in shown) and self.item.rarity == "Unique":
-            note = ("% = how good the roll is (100% = best). Rolls of 75% or more are checked:\n"
+            note = ("% = how good the roll is (100% = best). Rolls of 75% or more are ticked:\n"
                     "the price is that of copies about as good." if any(s.auto for s in shown) else
                     "% = how good the roll is (100% = best). No roll is 75% or more,\n"
                     "so the price is that of any copy.")
@@ -4263,7 +4362,7 @@ class PriceView:
         self.search_id = result.search_id
         if not result.listings:
             self.summary.config(text="No instant buyout listings")
-            self.detail.config(text="Uncheck some mods or lower the min values, then Search.")
+            self.detail.config(text="Untick some mods or lower the min values, then Search.")
             self.app.record(self, result, None, "no listings")
             self._relayout()
             return

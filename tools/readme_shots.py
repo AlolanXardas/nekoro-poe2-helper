@@ -1,16 +1,19 @@
 """README screenshots from the real panel: temp data folder (default settings, Discord off, no game log), default
 size and colour, real prices, seller names made up. About 3 trade searches and poe.ninja.
-Run: python tools/readme_shots.py <program folder> docs/screenshots"""
+The window is see-through, so this can run while the game does (only "search" takes the keyboard for a moment).
+Run: python tools/readme_shots.py <program folder> docs/screenshots [names of the pictures to take; none = all]"""
 import ctypes
 import json
 import os
 import shutil
-import subprocess
+import struct
 import sys
 import tempfile
+import time
+import zlib
 
 ctypes.windll.shcore.SetProcessDpiAwareness(1)
-ROOT, OUT = sys.argv[1], sys.argv[2]
+ROOT, OUT, NAMES = sys.argv[1], sys.argv[2], sys.argv[3:]
 os.makedirs(OUT, exist_ok=True)
 sys.path.insert(0, ROOT)
 import nekoro.trade as trade  # noqa: E402
@@ -82,16 +85,49 @@ app = ui.App(ROOT, data)
 app.presence.characters = lambda: ({}, None)
 
 
+def see_through():
+    win = app._get_panel().win
+    win.attributes("-alpha", 0.0)
+    win.attributes("-topmost", False)
+    win.lower()
+
+
 def shot(name):
-    w = app.panel.win
-    w.update()
-    x, y, wd, ht = w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height()
-    path = os.path.join(OUT, name + ".png")
-    ps = ("Add-Type -AssemblyName System.Drawing;"
-          f"$b=New-Object System.Drawing.Bitmap {wd},{ht};$g=[System.Drawing.Graphics]::FromImage($b);"
-          f"$g.CopyFromScreen({x},{y},0,0,$b.Size);$b.Save('{path}');")
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
-    print("saved", name, wd, ht)
+    if NAMES and name not in NAMES:
+        return
+    win = app.panel.win
+    see_through()
+    win.update()
+    time.sleep(0.3)
+    win.update()
+    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+    for make in (user32.GetDC, gdi32.CreateCompatibleDC, gdi32.CreateCompatibleBitmap):
+        make.restype = ctypes.c_void_p
+    w, h = win.winfo_width(), win.winfo_height()
+    screen = ctypes.c_void_p(user32.GetDC(None))
+    dc = ctypes.c_void_p(gdi32.CreateCompatibleDC(screen))
+    bitmap = ctypes.c_void_p(gdi32.CreateCompatibleBitmap(screen, w, h))
+    gdi32.SelectObject(dc, bitmap)
+    user32.PrintWindow(ctypes.c_void_p(int(win.wm_frame(), 16)), dc, 2)  # 2: also what is see-through
+    info = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0), 60)
+    pixels = ctypes.create_string_buffer(w * h * 4)  # blue, green, red, unused
+    gdi32.GetDIBits(dc, bitmap, 0, h, pixels, info, 0)
+    gdi32.DeleteDC(dc)
+    gdi32.DeleteObject(bitmap)
+    user32.ReleaseDC(None, screen)
+    rows = bytearray()
+    for y in range(h):
+        row, line = pixels.raw[y * w * 4:(y + 1) * w * 4], bytearray(w * 3)
+        line[0::3], line[1::3], line[2::3] = row[2::4], row[1::4], row[0::4]
+        rows += b"\0" + line
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    with open(os.path.join(OUT, name + ".png"), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
+    print("saved", name, w, h)
 
 
 plan = []
@@ -135,30 +171,27 @@ def start():
         s.entry.insert(0, "div")
         s._on_key()
 
-    plan.extend([
-        (lambda: app._show_item(sample("ring_advanced.txt"), 0), 9000),
-        (lambda: shot("price"), 300),
-        (lambda: app._show_item(sample("unique_quiver_advanced.txt"), 0), 12000),
-        (lambda: shot("unique"), 300),
-        (lambda: app._show_item(sample("currency_exalted.txt"), 0), 4000),
-        (lambda: app.panel._tool("history"), 600),
-        (lambda: shot("history"), 300),
-        (market, 1500),
-        (lambda: shot("market"), 300),
-        (lambda: app.panel.mods.show_tab("saved"), 600),
-        (lambda: shot("market_saved"), 300),
-        (lambda: app.panel._tool("rates"), 5000),
-        (lambda: shot("rates"), 300),
-        (lambda: app.panel._tool("regex"), 600),
-        (lambda: shot("regex"), 300),
-        (search, 3000),
-        (lambda: shot("search"), 300),
-        (lambda: app.panel._tool("loot"), 3000),
-        (lambda: shot("loot_filter"), 300),
-        (lambda: (app.settings_open.update({"keys", "discord"}), app.panel.show_tool("settings")), 800),
-        (lambda: shot("settings"), 300),
-        (lambda: print("sellers renamed:", len(fake)), 50),
-    ])
+    steps = [  # picture, [(action, wait in ms)]
+        ("price", [(lambda: app._show_item(sample("ring_advanced.txt"), 0), 9000)]),
+        ("unique", [(lambda: app._show_item(sample("unique_quiver_advanced.txt"), 0), 12000)]),
+        ("history", [(lambda: app._show_item(sample("currency_exalted.txt"), 0), 4000),
+                     (lambda: app.panel._tool("history"), 600)]),
+        ("market", [(market, 1500)]),
+        ("market_saved", [(lambda: app.panel.mods.show_tab("saved"), 600)]),
+        ("rates", [(lambda: app.panel._tool("rates"), 5000)]),
+        ("regex", [(lambda: app.panel._tool("regex"), 600)]),
+        ("search", [(search, 3000)]),
+        ("loot_filter", [(lambda: app.panel._tool("loot"), 3000)]),
+        ("settings", [(lambda: app.settings_open.update({"keys", "discord"}), 10),
+                      (lambda: app.panel.show_tool("settings"), 800)]),
+    ]
+    needs = {"history": ("price", "unique"), "market_saved": ("market",)}
+    wanted = set(NAMES) | {n for name in NAMES for n in needs.get(name, ())}
+    plan.append((see_through, 300))
+    for name, actions in steps:
+        if not NAMES or name in wanted:
+            plan.extend([*actions, (lambda name=name: shot(name), 300)])
+    plan.append((lambda: print("sellers renamed:", len(fake)), 50))
     run_plan()
 
 

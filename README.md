@@ -80,7 +80,7 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
   (possible price fixing), a big price jump, few listings, "not worth listing".
   Tick or untick mods and change the minimum values to search again.
 - **Uniques by their rolls.** Each roll shows how good it is (100% = best roll). Rolls of 75% or more are
-  checked, so the price is that of copies about as good as yours, not of the worst one. Useful for
+  ticked, so the price is that of copies about as good as yours, not of the worst one. Useful for
   ritual rewards.
 - **Currency.** Currency, runes, omens, fragments and the like are priced from the in-game exchange
   rates on poe.ninja.
@@ -103,12 +103,13 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
   values, press Copy, then paste with Ctrl+V into the search box of your stash or a vendor. Save a regex
   under a name (also one you typed or found on a website) and copy it again with one click.
 - **Loot filter.** Makes your own version of [NeverSink's filter](https://www.filterblade.xyz) and saves it straight
-  into the game's filter folder, in all 7 strictness versions: *Nekoro 1 Soft* to *Nekoro 7 Uber plus*. Choose the colours
-  (text, background, border), text size and sound (the game's own, or an mp3 or wav file) for each group of items, and one
-  volume for all sounds. Items and stacks worth a lot are highlighted by their poe.ninja price at the moment you save;
-  chosen items or item classes can always be shown or hidden, and hidden items can be shown in small text instead. Your
-  other filters are not touched. In game, pick one in Options > Game > Item Filter, and press the reload button there
-  after every change.
+  into the game's filter folder, in all 7 strictness versions: *Nekoro 1 Soft* to *Nekoro 7 Uber plus*. Pick a preset
+  (*Nekoro*, *NeverSink* or *PoE*, which looks like the game without a filter) and change what you like in it: colours
+  (text, background, border), text size and sound (the game's own, or an mp3 or wav file) for each group of items. One
+  volume sets all sounds. Items and stacks worth a lot are highlighted by their poe.ninja price at the moment you
+  save; chosen items or item classes can always be shown or hidden, normal, magic or rare equipment can be hidden, and
+  hidden items can be shown in small text instead. Your other filters are not touched. In game, pick one in Options >
+  Game > Item Filter, and press the reload button there after every change.
 - **Discord status** (off by default, turn it on in Settings). Shows *Playing Path of Exile 2*, your
   class or ascendancy with its picture, level, and area (act, map, hideout). Your character name and
   your account name (so friends can add you) are shown only if you turn them on in Settings, after
