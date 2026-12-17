@@ -1,8 +1,10 @@
 """Downloads NeverSink's PoE2 loot filter (MIT) into assets/filters: its 7 strictness files, the licence and the
-version. Run when a new release is out: python tools/update_filters.py"""
+version, and writes not_on_trade.txt: names in it the trade site does not list although the game knows them. Run when a new release is out: python tools/update_filters.py"""
 import io
 import json
 import os
+import sys
+import tempfile
 import urllib.request
 import zipfile
 
@@ -26,7 +28,15 @@ files = {f"{i}-{name.lower()}.filter": archive.read(f"{top}/NeverSink's filter 2
 files["LICENSE"] = archive.read(f"{top}/LICENSE")
 files["version.txt"] = tag.encode()
 os.makedirs(OUT, exist_ok=True)
-for name, data in files.items():
+for name, content in files.items():
     with open(os.path.join(OUT, name), "wb") as f:
-        f.write(data)
+        f.write(content)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from nekoro import data as trade, lootfilter  # noqa: E402
+
+with tempfile.TemporaryDirectory() as folder:
+    missing = sorted(lootfilter.known_names()[0] - trade.current_bases(folder))
+with open(os.path.join(OUT, "not_on_trade.txt"), "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(missing) + "\n")
+print("Not on the trade site (look for names the game has no more):", missing)
 print("NeverSink's filter", tag, "->", OUT, {n: len(d) for n, d in files.items()})

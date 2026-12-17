@@ -107,6 +107,13 @@ def load_item_names(cache_dir, max_age=86400):
     return out
 
 
+def current_bases(cache_dir, max_age=600):
+    """Base types the trade site knows now, or None when its list could not be loaded again (names may have changed)."""
+    path = os.path.join(cache_dir, "items.json")
+    bases = {base for _, base, _ in load_item_names(cache_dir, max_age)}
+    return bases if bases and time.time() - os.path.getmtime(path) < max_age + 60 else None
+
+
 def stat_choices(stats_data):
     """Every searchable mod: [(text, group label, id)], from the trade site's stat list."""
     out = []

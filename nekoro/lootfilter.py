@@ -360,6 +360,30 @@ def known_names():
     return bases, classes - NOT_OFFERED
 
 
+def gone_names(current):
+    """Names in NeverSink's filter that a patch renamed or removed: the game would refuse the whole filter. `current`: the
+    base types the trade site lists now. Names it never lists are in not_on_trade.txt (tools/update_filters.py)."""
+    return known_names()[0] - set(current) - set(_read("not_on_trade.txt").splitlines())
+
+
+def without(source, gone):
+    """The filter without these base types; a block for nothing else goes too."""
+    def change(m):
+        empty = False
+
+        def cut(line):
+            nonlocal empty
+            names = re.findall(r'"([^"]+)"', line.group(2))
+            kept = [n for n in names if n not in gone]
+            empty = empty or not kept
+            return line.group() if kept == names else line.group(1) + "".join(f' "{n}"' for n in kept)
+
+        body = re.sub(r"^([ \t]+BaseType ==)([^\n]*)", cut, m.group(3), flags=re.M)
+        return "" if empty else f"{m.group(1)}{m.group(2)}\n{body}"
+
+    return BLOCK.sub(change, source) if gone else source
+
+
 def own_block(key, conditions, looks):
     """A Show block of the program's own, in the look of its group."""
     text, back, border, size = LOOKS[key]
@@ -478,13 +502,13 @@ def version():
     return _read("version.txt").strip()
 
 
-def make(looks=None, show_hidden=False, volume=100, own="", hidden=(), keep=False):
+def make(looks=None, show_hidden=False, volume=100, own="", hidden=(), keep=False, gone=()):
     """Every strictness version: {file name: text}, each with a note on where it comes from and NeverSink's licence."""
     licence = "\n".join(("# " + line).rstrip() for line in _read("LICENSE").strip().splitlines())
     return {name + ".filter": f"{MARK}: saving there again replaces this file.\n"
                               f"# Based on NeverSink's filter for Path of Exile 2, version {version()}, {label}, changed "
                               f"by the program.\n#\n{licence}\n\n"
-                              + build(_read(source + ".filter"), looks, show_hidden, volume, own, hidden, keep)
+                              + build(without(_read(source + ".filter"), gone), looks, show_hidden, volume, own, hidden, keep)
             for source, label, name in VERSIONS}
 
 

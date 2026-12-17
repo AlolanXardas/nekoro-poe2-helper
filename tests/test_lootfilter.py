@@ -176,6 +176,19 @@ for name, *_ in lf.VERSIONS:
 print("with quality or sockets, shown in full:",
       {n: f"{seen[n, True] / (seen[n, True] + seen[n, False]):.0%}" for n, *_ in lf.VERSIONS})
 
+# names a patch took out of the game leave the filter: one of them would keep the game from loading it
+bases, _ = lf.known_names()
+assert lf.gone_names(bases) == set() and lf.gone_names(bases - {"Sapphire Ring", "Gold"}) == {"Sapphire Ring"}
+for name, *_ in lf.VERSIONS:
+    source = lf._read(name + ".filter")
+    out = lf.without(source, {"Sapphire Ring", "Divine Orb"})
+    assert lf.without(source, ()) == source == lf.without(source, {"Not There"})
+    active = "\n".join(body for _, _, body in blocks_of(out))
+    assert '"Sapphire Ring"' not in active and '"Divine Orb"' not in active and not re.search(r"BaseType ==\s*$", active, re.M)
+    assert len(blocks_of(source)) - 12 < len(blocks_of(out)) <= len(blocks_of(source))
+files = lf.make(gone={"Sapphire Ring"})
+assert not any('"Sapphire Ring"' in body for text in files.values() for _, _, body in blocks_of(text))
+
 # presets: the user's changes on top of a ready look, kept apart from it
 nekoro = lf.built_in("nekoro")
 assert nekoro and lf.built_in("neversink") == {} and set(nekoro) <= set(lf.LOOKS)

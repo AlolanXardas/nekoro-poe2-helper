@@ -20,8 +20,8 @@ import webbrowser
 from collections import Counter
 from dataclasses import dataclass
 
-from .data import (Prices, load_filter_groups, load_item_names, load_stats, load_uniques, resolve_league, site_url,
-                   stat_choices, write_json)
+from .data import (Prices, current_bases, load_filter_groups, load_item_names, load_stats, load_uniques,
+                   resolve_league, site_url, stat_choices, write_json)
 from .item import Item, parse_item
 from .market import (GROUP_HELP, GROUP_TYPES, GROUP_VALUE, WEIGHTED, LinkError, blank_query, clean, describe, is_empty,
                      link, needs_login, preset_query, read_link, request)
@@ -2658,51 +2658,63 @@ class LootFilterView:
         if not self._typed_all():  # a colour still being typed counts too
             self.status.config(text="Write colours as #rrggbb, for example #ff8800. Nothing was saved.", fg=WARN)
             return
-        if not self.app.config.get("filter_prices"):
-            self._write(None)
-            return
-        prices = self.app.prices
         if self.saving:
             return
-        if prices is None:
+        wanted, prices = bool(self.app.config.get("filter_prices")), self.app.prices
+        if wanted and prices is None:
             self.status.config(text="Still loading the league: try again in a moment.", fg=WARN)
             return
         self.saving = True
-        self.status.config(text="Loading prices…", fg=DIM)
+        self.status.config(text="Loading prices…" if wanted else "Loading item names…", fg=DIM)
 
         def work():
-            prices.refresh(everything=True)
-            return prices, {base for _, base, _ in load_item_names(self.app.cache_dir)}
+            if wanted:
+                prices.refresh(everything=True)
+            try:
+                return current_bases(self.app.cache_dir)
+            except Exception as err:  # the filter's own names are enough to go on
+                log.warning("Item names for the loot filter not loaded: %s", err)
+                return None
 
-        def loaded(found, err):
+        def loaded(bases, err):
             self.saving = False
             if not self.frame.winfo_exists():
                 return
-            if err or not prices.exalted_per_divine:
+            if err or wanted and not prices.exalted_per_divine:
                 log.warning("Prices for the loot filter not loaded: %s", err)
                 self.status.config(text="Could not load the prices. Nothing was saved: try again, or untick the highlight "
                                         "by prices.", fg=WARN)
                 return
-            self._write(found)
+            self._write(prices if wanted else None, bases)
 
         self.app.run_bg(work, loaded)
 
-    def _write(self, found):
-        """Saves the filters; found: (Prices, base types on the trade site) or None without the highlight by prices."""
-        looks, own, note = self._looks(), "", ""
+    def _write(self, prices, bases):
+        """Saves the filters; prices: None without the highlight by prices; bases: the trade site's base types now, None
+        when not known. One name the game does not know (renamed by a patch) would keep it from loading a filter."""
+        looks, lists, note = self._looks(), self._lists(), ""
         try:
-            own = lootfilter.list_blocks(self._lists(), looks)
-            if found:
-                prices, bases = found
+            known, gone = lootfilter.known_names()[0], set()
+            if bases:
+                gone = lootfilter.gone_names(bases)
+                known = known - gone | bases
+                missing = sorted({e["name"] for e in lists if not e["class"]} - known)
+                if gone or missing:
+                    log.info("Not in the game any more, left out of the loot filters: %s", sorted(gone | set(missing)))
+                if missing:
+                    lists = [e for e in lists if e["class"] or e["name"] in known]
+                    note = f" Left out, the game has no such item now: {', '.join(missing)}."
+            own = lootfilter.list_blocks(lists, looks)
+            if prices:
                 rate = prices.exalted_per_divine
                 values = {name: value for name, value in prices.by_name.items()
                           if prices.traded.get(name, 0) >= 1}  # hardly traded: the price says little (as in the rates)
                 high, mid = (n if unit == "div" else n / rate for n, unit in map(self._price, ("price_high", "price_mid")))
-                own += lootfilter.price_blocks(values, high, mid, bases | lootfilter.known_names()[0], looks)
-                note = f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
+                own += lootfilter.price_blocks(values, high, mid, known, looks)
+                note += f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
             sounds = {look["sound"] for look in looks.values() if isinstance(look.get("sound"), str)} - {"none"}
             folder = lootfilter.save(lootfilter.make(looks, bool(self.app.config.get("filter_small")), self._volume(), own,
-                                                     self._hidden(), bool(self.app.config.get("filter_keep_quality"))),
+                                                     self._hidden(), bool(self.app.config.get("filter_keep_quality")), gone),
                                      sounds=sorted(sounds))
         except (lootfilter.FilterError, OSError) as e:
             log.warning("Loot filters not saved: %s", e)
