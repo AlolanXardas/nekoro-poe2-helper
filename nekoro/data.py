@@ -13,8 +13,8 @@ NINJA_API = "https://poe.ninja/poe2/api/economy/exchange/current/overview"
 
 # poe.ninja exchange categories searched for currency-like items.
 NINJA_TYPES = [
-    "Currency", "Fragments", "Runes", "SoulCores", "Essences", "Ritual", "Delirium",
-    "Breach", "Abyss", "Expedition", "UncutGems", "Idols", "Talismans", "LineageSupportGems",
+    "Currency", "Fragments", "Runes", "SoulCores", "Essences", "Ritual", "Delirium", "Breach", "Abyss", "Expedition",
+    "UncutGems", "Idols", "Talismans", "LineageSupportGems", "Verisium", "Forgemarks",  # the last two: new in 1.0
 ]
 
 

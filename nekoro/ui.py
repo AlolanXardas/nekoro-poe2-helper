@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import queue
+import re
 import threading
 import subprocess
 import sys
@@ -168,7 +169,7 @@ TOOLS = [
     ("mods", "\uE728", "Market search (like in game) and saved searches"),
     ("rates", "", "Currency rates"),
     ("regex", "", "Stash search regex"),
-    ("loot", "\uE790", "Loot filter"),
+    ("loot", "\uE790", "Loot Filter"),
     ("browser", "", "Open in browser (trade site)"),
     ("settings", "", "Settings"),
     ("about", "\uE006", "Discord, GitHub and support"),
@@ -200,26 +201,30 @@ REGEX_HELP = (
     "The game reads at most 250 characters."
 )
 FILTER_HELP = (
-    "Save to the game writes 7 filters, from Nekoro 1 Soft (shows the most) to Nekoro 7 Uber plus (shows the least); "
-    "your other filters stay as they are. NeverSink recommends Semi-strict for beginners, and nothing above Strict while "
-    "levelling.\n"
-    "After every save, press the reload button next to Item Filter in the game's options.\n"
-    "Presets: Nekoro, NeverSink and PoE (items look as the game draws them). You can change all three. Each keeps its own "
-    "changes, and Default next to them takes back those of the chosen one. Save to the game uses the chosen one. Volume, "
-    "prices, lists and hiding are the same for all presets.\n"
-    "Change: colours, text size and sound of a group. Default = as in the preset. What a preset does not set stays as "
-    "NeverSink made it (it differs within a group: better items stand out more); if that text could not be read on your "
-    "background, it turns black or white.\n"
-    "Hide equipment: hides it like other hidden items, so it is shown in small text when that is ticked. Special "
-    "equipment and what you always show stay, and with the box below also what has quality or sockets (unless the "
-    "strictness version hides it anyway).\n"
+    "Save To Game writes 7 filters, from Nekoro 1 Soft (shows the most) to Nekoro 7 Uber plus (shows the least); your "
+    "other filters stay as they are. NeverSink recommends Semi-strict for beginners, and nothing above Strict while "
+    "levelling. After every save, press the reload button next to Item Filter in the game's options.\n"
+    "Items: what the filters show, for every kind of item. Action: Default leaves it to the chosen strictness version "
+    "(NeverSink's filter). Show: always, in the look of its group. Highlight: in the look of Your Highlights, with its "
+    "sound, beam and map icon. Hide: hidden like what the filter hides; its most valuable drops and special equipment "
+    "still show. A row without an action of its own does what the row above it does (dim), and the most specific row "
+    "wins: one item can differ from its category.\n"
+    "Rarity: which rarities the action is for (Not Rare: normal and magic); uniques have their own row. Except: what a "
+    "Hide leaves shown, items with quality or sockets, to sell for currency. They look as the filter shows them, or as "
+    "Quality Equipment where it would hide them.\n"
+    "Find: shows the row of an item or category. A class lists all its items when opened, unless it has more than 60 "
+    "(body armours, runes...): then it lists those with an action of their own and those found.\n"
+    "Show Hidden Items: in small text, instead of hiding them.\n"
+    "Highlight Valuable Items: everything on the currency exchange (currency, runes, omens, essences, uncut and lineage "
+    "gems...), also stacks worth enough together; not uniques or equipment. The prices are those of the moment you save: "
+    "save again for new ones. A price highlight goes before the rows above.\n"
+    "Looks: Nekoro, NeverSink and PoE (items look as the game draws them) are presets you can change. Each keeps its own "
+    "changes, and Default takes back those of the chosen one. Change: colours, text size and sound of a group. What a "
+    "preset does not set stays as NeverSink made it (it differs within a group: better items stand out more); if that "
+    "text could not be read on your background, it turns black or white.\n"
     "Sounds 1 to 16 are the game's own and can be heard only there. An own file (mp3 or wav) is copied into the filter "
     "folder. 100% is as loud as NeverSink's filter; the game's own item filter volume comes on top of it.\n"
-    "Prices: everything on the currency exchange (currency, runes, omens, essences, uncut and lineage gems...), also "
-    "stacks worth enough together. Not uniques or equipment. The prices are those of the moment you save: save again for "
-    "new ones.\n"
-    "Always show or hide works in all 7 filters and goes before everything else; one item goes before its whole class.\n"
-    "Special equipment: much sought bases, more quality or sockets than usual, high unidentified tiers."
+    "Special Equipment: much sought bases, more quality or sockets than usual, high unidentified tiers."
 )
 SETTINGS_HELP = (
     "Click a category to show or hide its settings.\n"
@@ -311,12 +316,10 @@ DEFAULT_CONFIG = {
     # what the user changed in each: {preset: {group key of lootfilter.LOOKS: {"text", "back", "border": "#rrggbb",
     # "size": 1-45, "sound": "none", 1-16 or a file, "volume": percent}}}
     "filter_presets": {},
-    "filter_hide": [],  # equipment rarities hidden too, keys of lootfilter.HIDEABLE
-    "filter_keep_quality": False,  # but not those with quality or sockets
+    "filter_rules": {},  # what is shown: {category key or "item:<base type>": rule}, see lootfilter.clean_rules
     "filter_prices": True,  # items worth at least these are highlighted (poe.ninja prices when the filter is saved)
     "filter_price_high": [1, "div"],
     "filter_price_mid": [20, "ex"],
-    "filter_lists": [],  # always show / always hide, see lootfilter.clean_lists
     "watch_sound": True,  # a sound with the note about new listings
 }
 SEARCH_PACES = [("safe", "Safe"), ("fast", "Fast")]
@@ -369,6 +372,18 @@ def load_config(path):
                 looks.setdefault(new, dict(looks["normal"]))
         config["filter_presets"] = {"neversink": looks} if looks else {}
         config["filter_preset"] = "neversink"
+    hidden, lists = config.pop("filter_hide", None), config.pop("filter_lists", None)  # 1.3: own ways to hide and show
+    keep = config.pop("filter_keep_quality", None)  # 1.3: one box for every Hide; now a choice of each
+    if "filter_rules" not in saved and (hidden or lists):
+        config["filter_rules"] = lootfilter.rules_from_old(hidden, lists, keep)
+        saved = {}  # written back below
+    elif keep is not None:
+        rules = config["filter_rules"] = lootfilter.clean_rules(config.get("filter_rules"))
+        for key, rule in rules.items():
+            if keep and rule["state"] == "hide":
+                rule["keep"] = list(lootfilter.KEEPS)
+        config["filter_rules"] = lootfilter.clean_rules(rules)
+        saved = {}
     if saved.get("far_away_px") == 700:  # the old default (until 1.1.0), lowered at the user's wish
         config["far_away_px"] = 400
         saved = {}  # written back below
@@ -418,6 +433,8 @@ class App:
         self.market_data = None  # (filter groups, item names) for the market search, once loaded
         self.settings_open = set()  # Settings categories opened (kept while the program runs)
         self.loot_open = None  # group whose look is being changed in the loot filter view
+        # the loot filter's tab, its categories shown open, items shown with Find (while the program runs)
+        self.loot_tab, self.loot_unfolded, self.loot_found = "items", set(), set()
         self.config = load_config(self.config_path)
         apply_theme(self.config.get("window_color"), self.config.get("stripes", True))
         apply_fonts(self.config.get("text_size", 0))
@@ -2118,15 +2135,16 @@ class RegexView:
 
 
 class LootFilterView:
-    """Makes loot filters from NeverSink's (lootfilter.py), with the user's own look for each group of items, and saves
-    every strictness version into the game's filter folder."""
+    """Makes loot filters from NeverSink's (lootfilter.py) and saves every strictness version into the game's filter
+    folder. Two tabs in the same order: Items (what is shown: a rule for any category or item) and Looks (how)."""
 
     PARTS = [("text", "Text"), ("back", "Background"), ("border", "Border")]
+    TABS = [("items", "Items"), ("looks", "Looks")]
 
     def __init__(self, panel):
         self.panel, self.app = panel, panel.app
         body = self.frame = tk.Frame(panel.content, bg=BG, padx=12, pady=10)
-        tk.Label(body, text="Loot filter", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
+        tk.Label(body, text="Loot Filter", bg=BG, fg=ACCENT, font=FONT_TITLE, anchor="w").pack(fill="x")
         tk.Label(body, text=f"Based on NeverSink's filter {lootfilter.version()}.", bg=BG, fg=DIM, font=FONT_S,
                  anchor="w").pack(fill="x")
         self.help_anchor = tk.Frame(body, bg=BG)
@@ -2135,6 +2153,406 @@ class LootFilterView:
                              wraplength=panel.text_width)
         bar = tk.Frame(body, bg=BG)
         bar.pack(fill="x", pady=(8, 0))
+        small_button(bar, "Save To Game", self._save)
+        small_button(bar, "Open Folder", self._open_folder)
+        self.status = tk.Label(body, text="Saves all 7 strictness versions, Nekoro 1 Soft to Nekoro 7 Uber plus.", bg=BG,
+                               fg=DIM, font=FONT_S, anchor="w", justify="left", wraplength=panel.text_width)
+        self.status.pack(fill="x", pady=(4, 0))
+        tabs = tk.Frame(body, bg=BG)
+        tabs.pack(fill="x", pady=(10, 0))
+        self.tab_labels = {}
+        for key, text in self.TABS:
+            label = self.tab_labels[key] = tk.Label(tabs, text=text, font=FONT_S, padx=16, pady=4, cursor="hand2")
+            label.pack(side="left", padx=(0, 4))
+            label.bind("<ButtonRelease-1>", lambda e, k=key: self.show_tab(k))
+        self.items_tab, self.looks_tab = tk.Frame(body, bg=BG), tk.Frame(body, bg=BG)
+        self.rows = {}  # look key: (its frame, the example label, the frame around it, the button)
+        self.fields = {}  # part: Entry, of the look being changed
+        self.editor = None
+        self.saving = False
+        self._build_items(self.items_tab)
+        self._build_looks(self.looks_tab)
+        self.show_tab(self.app.loot_tab)
+
+    def toggle_help(self):
+        toggle_help(self)
+
+    def on_enter(self):
+        pass
+
+    def show_tab(self, key):
+        self.app.loot_tab = key
+        for name, label in self.tab_labels.items():
+            on = name == key
+            label.config(bg=ACCENT if on else PANEL, fg=BG if on else FG)
+        (self.looks_tab if key == "items" else self.items_tab).pack_forget()
+        (self.items_tab if key == "items" else self.looks_tab).pack(fill="x", pady=(8, 0))
+        self.panel.area.top()
+        self.panel.relayout()
+
+    def _change(self, key, value):
+        self.app.set_config(key, value)
+        self.status.config(text="Changed. Press Save To Game to use it.", fg=ACCENT)
+
+    def _check(self, parent, text, setting, on_change=None):
+        on = tk.BooleanVar(value=bool(self.app.config.get(setting)))
+
+        def changed():
+            self._change(setting, on.get())
+            if on_change:
+                on_change(on.get())
+
+        tk.Checkbutton(parent, text=text, variable=on, anchor="w", command=changed, **check_style(BG)).pack(
+            fill="x", pady=(2, 0))
+        return on
+
+    def _number(self, parent, value, setter, low, high, width=5):
+        """A field for a number from low to high; a wrong one turns red and is not used."""
+        entry = tk.Entry(parent, width=width, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S,
+                         justify="right")
+        entry.insert(0, f"{value:g}")
+
+        def changed(event=None):
+            try:
+                number = float(entry.get().replace(",", "."))
+            except ValueError:
+                number = None
+            valid = number is not None and low <= number <= high
+            entry.config(fg=FG if valid else LOW)
+            if valid:
+                setter(int(number) if number.is_integer() else number)
+
+        entry.bind("<KeyRelease>", changed)
+        entry.bind("<FocusOut>", changed)
+        return entry
+
+    def _menu(self, parent, options, current, on_pick, width=None):
+        var = tk.StringVar()
+        menu = tk.OptionMenu(parent, var, "")
+        style_menu(menu)
+        if width:
+            menu.config(width=width)
+        SettingsView._fill(self, menu, var, options, current, on_pick)
+        return menu, var
+
+    # items: what is shown ----------------------------------------------------------
+    def _build_items(self, body):
+        line = tk.Frame(body, bg=BG)
+        line.pack(fill="x")
+        tk.Label(line, text="Find", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
+        self.add_entry = tk.Entry(line, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
+        self.add_entry.pack(side="left", fill="x", expand=True, ipady=2)
+        self.add_entry.bind("<KeyRelease>", self._find)
+        self.add_entry.bind("<Return>", lambda e: (self._add_found(), "break")[1])
+        self.add_entry.bind("<Down>", lambda e: self._move_found(1))
+        self.add_entry.bind("<Up>", lambda e: self._move_found(-1))
+        self.add_entry.bind("<Escape>", lambda e: self._clear_found())
+        self.found = []  # (text shown, what to do: category key or "item:<name>")
+        self.found_box = tk.Frame(body, bg=BG)
+        self.found_box.pack(fill="x")
+        self.found_list = tk.Listbox(self.found_box, bg=PANEL, fg=FG, font=FONT_S, relief="flat", selectbackground=ACCENT,
+                                     selectforeground=BG, highlightthickness=0, activestyle="none")
+        self.found_list.bind("<ButtonRelease-1>", lambda e: self.frame.after(1, self._add_found))
+        self.nothing = tk.Label(self.found_box, text="Nothing found. A unique is listed under its base type.", bg=BG,
+                                fg=DIM, font=FONT_S, anchor="w")
+        self.tree_box = tk.Frame(body, bg=BG)
+        self.tree_box.pack(fill="x", pady=(6, 0))
+        self.tree_rows = {}  # rule key: its row frame
+        self._show_tree()
+
+        self._check(body, "Show Hidden Items", "filter_small")
+        holder = tk.Frame(body, bg=BG)
+        prices = tk.Frame(holder, bg=BG)
+
+        def show_prices(on):
+            if on:
+                prices.pack(fill="x")
+            else:
+                prices.pack_forget()
+                holder.configure(height=1)
+            self.panel.relayout()
+
+        self._check(holder, "Highlight Valuable Items", "filter_prices", show_prices)
+        holder.pack(fill="x")
+        for key in ("price_high", "price_mid"):
+            self._price_line(prices, key)
+        if self.app.config.get("filter_prices"):
+            prices.pack(fill="x")
+
+    def _rules(self):
+        return lootfilter.clean_rules(self.app.config.get("filter_rules"))
+
+    def _set_rule(self, key, rule):
+        rules = self._rules()
+        rules.pop(key, None)
+        if rule:
+            rules[key] = rule
+        self._change("filter_rules", rules)
+        self.frame.after(1, self._show_tree)  # not inside the menu's own callback
+
+    def _unfolded(self):
+        return self.app.loot_unfolded
+
+    def _fold(self, key):
+        self._unfolded().symmetric_difference_update({key})
+        self._show_tree()
+
+    LIST_MAX = 60  # a class with more items lists only those with a rule or shown with Find
+
+    def _items_in(self, rules, leaf):
+        names = lootfilter.names_in(leaf)
+        if not 2 <= len(names) <= self.LIST_MAX:
+            names = [k[5:] for k in {*rules, *self.app.loot_found} if k.startswith("item:")
+                     and lootfilter.item_data()["leaf_of"].get(k[5:]) == leaf.key]
+        # Waystone (Tier 2) before (Tier 10)
+        return ["item:" + n for n in sorted(names, key=lambda n: [int(p) if p.isdigit() else p
+                                                                   for p in re.split(r"(\d+)", n)])]
+
+    COLUMNS = ["Item", "Action", "Rarity", "Except"]  # the head of the tree
+    KEEP_TEXT = {(): "Nothing", ("quality",): "Quality", ("sockets",): "Sockets", ("quality", "sockets"): "Both"}
+
+    def _show_tree(self):
+        box = self.tree_box
+        for child in box.winfo_children():
+            child.destroy()
+        box.columnconfigure(0, weight=1)
+        self.tree_rows = {}
+        rules, shown = self._rules(), []
+
+        def walk(nodes):
+            for node in nodes:
+                items = self._items_in(rules, node) if not node.children else []
+                many = 0 if node.children else len(lootfilter.names_in(node))
+                many = many if many > self.LIST_MAX else 0
+                shown.append((node, None, bool(node.children or items or many)))
+                if node.key in self._unfolded():
+                    walk(node.children)
+                    shown.extend((node, key, False) for key in items)
+                    if many:
+                        shown.append((node, f"{many} items: type the name of one in Find above.", None))
+
+        walk(lootfilter.TREE)
+        for column, text in enumerate(self.COLUMNS):
+            tk.Label(box, text=text, bg=BG, fg=ACCENT, font=FONT_S, anchor="w", padx=8 if column else 4).grid(
+                row=0, column=column, sticky="we", pady=(0, 2))
+        for i, (node, item, foldable) in enumerate(shown):
+            if foldable is None:  # a note under a class too long to list
+                color = stripe_row(box, i + 1, len(self.COLUMNS), i)
+                tk.Label(box, text=item, bg=color, fg=DIM, font=FONT_S, anchor="w", padx=node.depth() * 14 + 26,
+                         pady=3).grid(row=i + 1, column=0, columnspan=len(self.COLUMNS), sticky="we")
+                continue
+            self._tree_row(box, i, node, item, foldable, rules)
+        self.panel.relayout()
+
+    def _inherited(self, rules, node):
+        """The rule a category without its own follows: of the nearest category above with one."""
+        while node is not None:
+            if node.key in rules:
+                return rules[node.key]
+            node = node.parent
+        return None
+
+    def _tree_row(self, box, i, node, item, foldable, rules):
+        """One row: the name, then its own choices (or, dim, those it follows): action, rarity, what a Hide keeps."""
+        color, line = row_color(i), i + 1
+        band = tk.Frame(box, bg=color)
+        band.grid(row=line, column=0, columnspan=len(self.COLUMNS), sticky="nsew")
+        key = item or node.key
+        name_cell = tk.Frame(box, bg=color)
+        name_cell.grid(row=line, column=0, sticky="we", pady=2)
+        parts = self.tree_rows[key] = [band, name_cell]  # what has the row's colour (to flash it)
+        depth = node.depth() - 1 + (1 if item else 0)
+        icons = ("\uE70D", "\uE76C") if self.app.icon_font != "Segoe UI Symbol" else ("▾", "▸")  # chevrons
+        arrow = tk.Label(name_cell, text=icons[node.key not in self._unfolded()] if foldable else "", bg=color, fg=FG,
+                         font=(self.app.icon_font, max(7, FONT_S[1] - 2)), width=2, cursor="hand2" if foldable else "")
+        arrow.pack(side="left", padx=(depth * 14, 0))
+        name = tk.Label(name_cell, text=item[5:] if item else node.label, bg=color, fg=FG, font=FONT_S, anchor="w",
+                        cursor="hand2" if foldable else "")
+        name.pack(side="left", fill="x", expand=True)
+        parts += [arrow, name]
+        if foldable:
+            for widget in (arrow, name):
+                widget.bind("<ButtonRelease-1>", lambda e, k=node.key: self._fold(k))
+        rule = rules.get(key)
+        options = [(label, state) for state, label in lootfilter.STATES]
+        options = [("As Above", None)] + options if item or node.parent else [("Default", None)] + options[1:]
+        menu, var = self._menu(box, options, rule["state"] if rule else None,
+                               lambda state: self._set_rule(key, {**(rule or {}), "state": state} if state else None),
+                               width=9)
+        menu.grid(row=line, column=1, sticky="we", padx=(6, 0), pady=1)
+
+        def dim(column, text):
+            label = tk.Label(box, text=text, bg=color, fg=DIM, font=FONT_S, anchor="w", padx=8)
+            label.grid(row=line, column=column, sticky="we", padx=(6, 0))
+            parts.append(label)
+
+        if rule is None:  # what it follows, dim
+            above = self._inherited(rules, node if item else node.parent)
+            var.set(dict(lootfilter.STATES)[above["state"]] if above else "Default")
+            menu.config(fg=DIM)
+            if above and above["state"] != "neversink" and node.rarities:
+                dim(2, self._rarity_text(above.get("rarity"), node.rarities))
+            if above and above["state"] == "hide" and node.keeps:
+                dim(3, self.KEEP_TEXT[tuple(k for k in above.get("keep", ()) if k in node.keeps)])
+            return
+        if node.rarities and rule["state"] != "neversink":
+            self._rarity_menu(box, node.rarities, rule, key).grid(row=line, column=2, sticky="we", padx=(6, 0), pady=1)
+        if node.keeps and rule["state"] == "hide":
+            self._keep_menu(box, node.keeps, rule, key).grid(row=line, column=3, sticky="we", padx=(6, 0), pady=1)
+
+    @staticmethod
+    def _rarity_text(rarity, allowed):
+        """A choice of rarities in a word or two: All, Rare, Not Rare."""
+        chosen = [r for r in allowed if r in (rarity or allowed)]
+        if len(chosen) == len(allowed):
+            return "All"
+        if len(chosen) == 1:
+            return chosen[0]
+        return "Not " + next(r for r in allowed if r not in chosen)
+
+    def _keep_menu(self, parent, allowed, rule, key):
+        """Which items a Hide leaves shown: those with quality, with sockets (to sell for currency)."""
+        options = [(self.KEEP_TEXT[()], None)] + [(self.KEEP_TEXT[(k,)], [k]) for k in allowed]
+        if len(allowed) == 2:
+            options.append((self.KEEP_TEXT[tuple(allowed)], list(allowed)))
+        menu, _ = self._menu(parent, options, rule.get("keep"),
+                             lambda value: self._set_rule(key, {k: v for k, v in rule.items() if k != "keep"}
+                                                          | ({"keep": value} if value else {})), width=7)
+        return menu
+
+    def _rarity_menu(self, parent, allowed, rule, key):
+        subsets = [[r] for r in allowed]
+        if len(allowed) == 3:
+            subsets += [[r for r in allowed if r != left] for left in reversed(allowed)]  # Not Rare first
+        options = [("All", None)] + [(self._rarity_text(s, allowed), s) for s in subsets]
+        menu, _ = self._menu(parent, options, rule.get("rarity"),
+                             lambda value: self._set_rule(key, {k: v for k, v in rule.items() if k != "rarity"}
+                                                          | ({"rarity": value} if value else {})),
+                             width=8)
+        return menu
+
+    def _names(self):
+        """(text shown, rule key, words to find it by) for every category and item."""
+        if not hasattr(self, "_all_names"):
+            names = [(f"{n.label}   (category)", n.key, n.label.lower()) for n in lootfilter.NODES.values()]
+            for item, leaf in sorted(lootfilter.item_data()["leaf_of"].items()):
+                names.append((f"{item}   ({lootfilter.NODES[leaf].label.lower()})", "item:" + item, item.lower()))
+            self._all_names = names
+        return self._all_names
+
+    def _find(self, event=None):
+        if event is not None and event.keysym in ("Up", "Down", "Return", "Escape"):
+            return
+        words = self.add_entry.get().lower().split()
+        text = " ".join(words)
+        found = [n for n in self._names() if all(w in n[2] for w in words)] if words else []
+        self.found = sorted(found, key=lambda n: (not n[2].startswith(text), len(n[2])))[:8]
+        lst = self.found_list
+        lst.delete(0, "end")
+        for i, (shown, _, _) in enumerate(self.found):
+            lst.insert("end", " " + shown)
+            lst.itemconfig(i, background=PANEL if i % 2 else STRIPE)
+        if self.found:
+            lst.config(height=len(self.found))
+            lst.selection_set(0)
+            lst.pack(fill="x", pady=(2, 4))
+        else:
+            lst.pack_forget()
+            self.found_box.configure(height=1)
+        if words and not self.found:
+            self.nothing.pack(fill="x")
+        else:
+            self.nothing.pack_forget()
+        self.panel.relayout()
+
+    def _clear_found(self):
+        """Esc: closes the list of names first, the panel with the next press."""
+        if not self.found:
+            return None
+        self.add_entry.delete(0, "end")
+        self._find()
+        return "break"
+
+    def _move_found(self, step):
+        if self.found:
+            current = self.found_list.curselection()
+            i = max(0, min(len(self.found) - 1, (current[0] if current else -1) + step))
+            self.found_list.selection_clear(0, "end")
+            self.found_list.selection_set(i)
+        return "break"
+
+    def _add_found(self):
+        """Shows the row of the item or category found."""
+        current = self.found_list.curselection()
+        if not self.found or not current:
+            return
+        _, key, _ = self.found[current[0]]
+        node = lootfilter.leaf_of(key[5:]) if key.startswith("item:") else lootfilter.NODES[key]
+        if key.startswith("item:"):
+            self.app.loot_found.add(key)
+        up = node if key.startswith("item:") or node.children else node.parent
+        while up:
+            self._unfolded().add(up.key)
+            up = up.parent
+        self.add_entry.delete(0, "end")
+        self._find()
+        self._show_tree()
+        row = self.tree_rows.get(key)
+        if row:
+            self.panel.area.see(row[0])
+            self._flash(row)
+
+    def _flash(self, row, times=4, usual=None):
+        """Makes a row (its widgets of the row's colour) stand out for a moment."""
+        if not row[0].winfo_exists():
+            return
+        usual = usual or row[0].cget("bg")
+        for widget in row:
+            widget.config(bg=TOOL_HOVER if times % 2 == 0 and times else usual)
+        if times:
+            self.frame.after(300, lambda: self._flash(row, times - 1, usual))
+
+    # prices ------------------------------------------------------------------------
+    def _price(self, key):
+        """(number, "div" or "ex") from which items get the look `key`."""
+        value = self.app.config.get(f"filter_{key}")
+        if (isinstance(value, list) and len(value) == 2 and type(value[0]) in (int, float) and value[0] > 0
+                and value[1] in ("div", "ex")):
+            return tuple(value)
+        return tuple(DEFAULT_CONFIG[f"filter_{key}"])
+
+    def _price_label(self, key):
+        number, unit = self._price(key)
+        return f"Worth {number:g}+ {unit}"
+
+    def _price_line(self, parent, key):
+        line = tk.Frame(parent, bg=BG)
+        line.pack(fill="x", padx=(24, 0), pady=1)
+        tk.Label(line, text="Worth At Least", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 6))
+        number, unit = self._price(key)
+
+        def change(number=None, unit=None):
+            old = self._price(key)
+            new = (old[0] if number is None else number, unit or old[1])
+            if new != old:
+                self._change(f"filter_{key}", list(new))
+                if key in self.rows:
+                    self.rows[key][1].config(text=self._price_label(key))
+
+        self._number(line, number, lambda n: change(number=n), 0.01, 100000).pack(side="left", ipady=1)
+        self._menu(line, [("div", "div"), ("ex", "ex")], unit, lambda u: change(unit=u))[0].pack(side="left", padx=4)
+
+    # looks: how it is shown ------------------------------------------------------------
+    LOOK_SECTIONS = [
+        ("Highlights", ["always", "price_high", "price_mid", "top"]),
+        ("Groups", ["currency", "currency_low", "sockets", "uniques", "uniques_low", "gems", "waystones", "waystones_low",
+                    "fragments", "special", "quality", "rares", "magic", "normal", "jewels", "flasks", "materials", "gold",
+                    "small"]),
+    ]
+
+    def _build_looks(self, body):
+        bar = tk.Frame(body, bg=BG)
+        bar.pack(fill="x")
         tk.Label(bar, text="Preset", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
         self.presets = {}
         for key, label in lootfilter.PRESETS:
@@ -2144,80 +2562,20 @@ class LootFilterView:
         self.sure = False  # Default was clicked once
         self.reset = small_button(bar, "Default", self._reset_preset, side="right")
         self._show_preset()
-        bar = tk.Frame(body, bg=BG)
-        bar.pack(fill="x", pady=(8, 0))
-        small_button(bar, "Save to the game", self._save)
-        small_button(bar, "Open folder", self._open_folder)
-        self.status = tk.Label(body, text="Saves all 7 strictness versions, Nekoro 1 Soft to Nekoro 7 Uber plus.", bg=BG,
-                               fg=DIM, font=FONT_S, anchor="w", justify="left", wraplength=panel.text_width)
-        self.status.pack(fill="x", pady=(4, 0))
-
-        line = tk.Frame(body, bg=BG)
-        line.pack(fill="x", pady=(10, 0))
-        tk.Label(line, text="Sound volume", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
-        self._number(line, self._volume(), self._set_volume, 1, 100).pack(side="left", ipady=1)
-        tk.Label(line, text="%", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(3, 0))
-
-        self.rows = {}  # group key: (its frame, the example label, the frame around it, the button)
-        self.fields = {}  # part: Entry, of the group being changed
-        self.editor = None
-        self.saving = False
-        labels = {key: label for key, label, _ in lootfilter.GROUPS}
-        self.hidden_box = self._option(body, "Show hidden items in small text", "filter_small", ("small",))
-        self._row(self.hidden_box, "small", labels["small"], row_color(0))
         line = tk.Frame(body, bg=BG)
         line.pack(fill="x", pady=(8, 0))
-        tk.Label(line, text="Hide equipment", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
-        for key, label in lootfilter.HIDEABLE:
-            on = tk.BooleanVar(value=key in self._hidden())
-            tk.Checkbutton(line, text=label, variable=on, command=lambda k=key, on=on: self._hide(k, on.get()),
-                           **check_style(BG)).pack(side="left", padx=(0, 8))
-        keep = tk.BooleanVar(value=bool(self.app.config.get("filter_keep_quality")))
-        tk.Checkbutton(body, text="Do not hide equipment with quality or sockets", variable=keep, anchor="w",
-                       command=lambda: self._change("filter_keep_quality", keep.get()), **check_style(BG)).pack(fill="x")
-        self.price_box = self._option(body, "Highlight valuable items by poe.ninja prices", "filter_prices",
-                                      ("price_high", "price_mid"))
-        for i, key in enumerate(("price_high", "price_mid")):
-            self._row(self.price_box, key, self._price_label(key), row_color(i))
-            self._price_fields(key)
-
-        tk.Label(body, text="Always show or hide", bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(10, 2))
-        line = tk.Frame(body, bg=BG)
-        line.pack(fill="x")
-        tk.Label(line, text="Item or class", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
-        self.add_entry = tk.Entry(line, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S)
-        self.add_entry.pack(side="left", fill="x", expand=True, ipady=2)
-        self.add_entry.bind("<KeyRelease>", self._find)
-        self.add_entry.bind("<Return>", lambda e: (self._add_found(), "break")[1])
-        self.add_entry.bind("<Down>", lambda e: self._move_found(1))
-        self.add_entry.bind("<Up>", lambda e: self._move_found(-1))
-        self.add_entry.bind("<Escape>", lambda e: self._clear_found())
-        self.found, self.names = [], None  # entries offered; every name that can be added, loaded when first needed
-        self.found_box = tk.Frame(body, bg=BG)
-        self.found_box.pack(fill="x")
-        self.found_list = tk.Listbox(self.found_box, bg=PANEL, fg=FG, font=FONT_S, relief="flat", selectbackground=ACCENT,
-                                     selectforeground=BG, highlightthickness=0, activestyle="none")
-        self.found_list.bind("<ButtonRelease-1>", lambda e: self.frame.after(1, self._add_found))
-        self.nothing = tk.Label(self.found_box, text="Nothing found. A unique is listed under its base type.", bg=BG, fg=DIM,
-                                font=FONT_S, anchor="w")
-        self.lists_box = tk.Frame(body, bg=BG)
-        self.lists_box.pack(fill="x")
-        self._row(body, "always", "Always shown items", row_color(0))
-        self._show_lists()
-
-        tk.Label(body, text="Looks", bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(10, 2))
-        for i, (key, label, _) in enumerate(g for g in lootfilter.GROUPS if g[0] != "small"):
-            self._row(body, key, label, row_color(i))
+        tk.Label(line, text="Sound Volume", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(0, 8))
+        self._number(line, self._volume(), self._set_volume, 1, 100).pack(side="left", ipady=1)
+        tk.Label(line, text="%", bg=BG, fg=FG, font=FONT_S).pack(side="left", padx=(3, 0))
+        labels = {key: label for key, label, _ in lootfilter.GROUPS} | {"always": "Your Highlights"}
+        for title, keys in self.LOOK_SECTIONS:
+            tk.Label(body, text=title, bg=BG, fg=ACCENT, font=FONT_H, anchor="w").pack(fill="x", pady=(10, 2))
+            for i, key in enumerate(keys):
+                label = self._price_label(key) if key.startswith("price") else labels[key]
+                self._row(body, key, label, row_color(i))
         if self.app.loot_open in self.rows:
             self._open_editor(self.app.loot_open)
 
-    def toggle_help(self):
-        toggle_help(self)
-
-    def on_enter(self):
-        pass
-
-    # looks ---------------------------------------------------------------------
     def _preset(self):
         chosen = self.app.config.get("filter_preset")
         return chosen if chosen in dict(lootfilter.PRESETS) else "nekoro"
@@ -2271,63 +2629,6 @@ class LootFilterView:
             self._show(key)
         self.panel.relayout()
 
-    def _hidden(self):
-        saved = self.app.config.get("filter_hide")
-        return [key for key, _ in lootfilter.HIDEABLE if key in (saved if isinstance(saved, list) else ())]
-
-    def _hide(self, key, on):
-        self._change("filter_hide", [k for k, _ in lootfilter.HIDEABLE if (on if k == key else k in self._hidden())])
-
-    def _change(self, key, value):
-        self.app.set_config(key, value)
-        self.status.config(text="Changed. Press Save to the game to use it.", fg=ACCENT)
-
-    def _option(self, body, text, setting, keys):
-        """A checkbox; the box it returns, with the rows `keys`, shows only while it is ticked."""
-        on = tk.BooleanVar(value=bool(self.app.config.get(setting)))
-        outer = tk.Frame(body, bg=BG)
-        box = tk.Frame(outer, bg=BG)
-
-        def show():
-            if on.get():
-                box.pack(fill="x")
-                return
-            if self.app.loot_open in keys and self.editor is not None:
-                self._close_editor()
-            box.pack_forget()
-            outer.configure(height=1)  # a frame keeps its size when its last child goes
-
-        def changed():
-            self._change(setting, on.get())
-            show()
-            self.panel.relayout()
-
-        tk.Checkbutton(body, text=text, variable=on, anchor="w", command=changed, **check_style(BG)).pack(
-            fill="x", pady=(8, 0))
-        outer.pack(fill="x")
-        show()
-        return box
-
-    def _number(self, parent, value, setter, low, high, width=5):
-        """A field for a number from low to high; a wrong one turns red and is not used."""
-        entry = tk.Entry(parent, width=width, bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=FONT_S,
-                         justify="right")
-        entry.insert(0, f"{value:g}")
-
-        def changed(event=None):
-            try:
-                number = float(entry.get().replace(",", "."))
-            except ValueError:
-                number = None
-            valid = number is not None and low <= number <= high
-            entry.config(fg=FG if valid else LOW)
-            if valid:
-                setter(int(number) if number.is_integer() else number)
-
-        entry.bind("<KeyRelease>", changed)
-        entry.bind("<FocusOut>", changed)
-        return entry
-
     def _volume(self):
         volume = self.app.config.get("filter_volume")
         return volume if type(volume) in (int, float) and 1 <= volume <= 100 else lootfilter.DEFAULT_VOLUME
@@ -2336,162 +2637,7 @@ class LootFilterView:
         if value != self._volume():
             self._change("filter_volume", value)
 
-    # prices ----------------------------------------------------------------------
-    def _price(self, key):
-        """(number, "div" or "ex") from which items get the look `key`."""
-        value = self.app.config.get(f"filter_{key}")
-        if (isinstance(value, list) and len(value) == 2 and type(value[0]) in (int, float) and value[0] > 0
-                and value[1] in ("div", "ex")):
-            return tuple(value)
-        return tuple(DEFAULT_CONFIG[f"filter_{key}"])
-
-    def _price_label(self, key):
-        number, unit = self._price(key)
-        return f"Worth {number:g} {unit} or more"
-
-    def _price_fields(self, key):
-        head = self.rows[key][3].master
-        number, unit = self._price(key)
-
-        def change(number=None, unit=None):
-            old = self._price(key)
-            new = (old[0] if number is None else number, unit or old[1])
-            if new != old:
-                self._change(f"filter_{key}", list(new))
-                self.rows[key][1].config(text=self._price_label(key))
-
-        units = tk.StringVar()
-        menu = tk.OptionMenu(head, units, "")
-        style_menu(menu)
-        SettingsView._fill(self, menu, units, [("div", "div"), ("ex", "ex")], unit, lambda u: change(unit=u))
-        menu.pack(side="right", padx=(4, 8))
-        self._number(head, number, lambda n: change(number=n), 0.01, 100000).pack(side="right", ipady=1)
-
-    # always show or hide -------------------------------------------------------------
-    EQUIPMENT = ("Accessories", "Armour", "Weapons", "Flasks", "Jewels", "Maps", "Sanctum")  # groups with rarities
-
-    def _lists(self):
-        return lootfilter.clean_lists(self.app.config.get("filter_lists"))
-
-    def _load_names(self):
-        """Item classes and base types: those in NeverSink's filter and every one on the trade site."""
-        self.names = []  # loading
-        cache = self.app.cache_dir
-
-        def work():
-            bases, classes = lootfilter.known_names()
-            try:
-                groups = {base: group for _, base, group in load_item_names(cache)}
-            except Exception as err:  # no internet: the filter's own names are enough to go on
-                log.warning("Item names for the loot filter not loaded: %s", err)
-                groups = {}
-            names = [(c, True, "item class", c not in lootfilter.NO_RARITY) for c in classes]
-            names += [(b, False, groups.get(b, "").lower(), groups.get(b) in self.EQUIPMENT)
-                      for b in bases | set(groups)]
-            return sorted(names, key=lambda n: (not n[1], len(n[0]), n[0]))
-
-        def loaded(names, err):
-            if self.frame.winfo_exists():
-                self.names = names or []
-                self._find()
-
-        self.app.run_bg(work, loaded)
-
-    def _find(self, event=None):
-        if event is not None and event.keysym in ("Up", "Down", "Return", "Escape"):
-            return
-        words = self.add_entry.get().lower().split()
-        if words and self.names is None:
-            self._load_names()
-        text = " ".join(words)
-        found = [n for n in self.names or () if all(w in n[0].lower() for w in words)] if words else []
-        self.found = sorted(found, key=lambda n: not n[0].lower().startswith(text))[:8]
-        lst = self.found_list
-        lst.delete(0, "end")
-        for i, (name, is_class, group, _) in enumerate(self.found):
-            lst.insert("end", f" All {name}" if is_class else f" {name}" + (f"   ({group})" if group else ""))
-            lst.itemconfig(i, background=PANEL if i % 2 else STRIPE)
-        if self.found:
-            lst.config(height=len(self.found))
-            lst.selection_set(0)
-            lst.pack(fill="x", pady=(2, 4))
-        else:
-            lst.pack_forget()
-            self.found_box.configure(height=1)
-        if words and self.names and not self.found:
-            self.nothing.pack(fill="x")
-        else:
-            self.nothing.pack_forget()
-        self.panel.relayout()
-
-    def _clear_found(self):
-        """Esc: closes the list of names first, the panel with the next press."""
-        if not self.found:
-            return None
-        self.add_entry.delete(0, "end")
-        self._find()
-        return "break"
-
-    def _move_found(self, step):
-        if self.found:
-            current = self.found_list.curselection()
-            i = max(0, min(len(self.found) - 1, (current[0] if current else -1) + step))
-            self.found_list.selection_clear(0, "end")
-            self.found_list.selection_set(i)
-        return "break"
-
-    def _add_found(self):
-        current = self.found_list.curselection()
-        if not self.found or not current:
-            return
-        name, is_class, _, has_rarity = self.found[current[0]]
-        lists = self._lists()
-        if not has_rarity and any(e["name"] == name and e["class"] == is_class for e in lists):
-            self.status.config(text=f"{name} is on the list already.", fg=WARN)
-        else:
-            lists.append({"name": name, "class": is_class, "show": True, "rarity": "any" if has_rarity else None})
-            self._change("filter_lists", lists)
-        self.add_entry.delete(0, "end")
-        self._find()
-        self._show_lists()
-
-    def _show_lists(self):
-        box = self.lists_box
-        for child in box.winfo_children():
-            child.destroy()
-        lists = self._lists()
-        box.columnconfigure(0, weight=1)
-        for i, entry in enumerate(lists):
-            color = stripe_row(box, i, 4, i + 1)
-            tk.Label(box, text=f"All {entry['name']}" if entry["class"] else entry["name"], bg=color, fg=FG, font=FONT_S,
-                     anchor="w", padx=4).grid(row=i, column=0, sticky="w")
-            menus = [("show", [("Show", True), ("Hide", False)])]
-            if entry["rarity"]:
-                menus.append(("rarity", [(label, key) for key, label, _ in lootfilter.RARITIES]))
-            for c, (part, options) in enumerate(menus):
-                var = tk.StringVar()
-                menu = tk.OptionMenu(box, var, "")
-                style_menu(menu)
-                SettingsView._fill(self, menu, var, options, entry[part],
-                                   lambda v, i=i, part=part: self._edit_list(i, part, v))
-                menu.grid(row=i, column=1 + c, sticky="ew", padx=(6, 0), pady=2)
-            small_button(box, "×", lambda i=i: self._edit_list(i, None, None), side=None).grid(row=i, column=3,
-                                                                                              padx=(6, 4), pady=2)
-        if not lists:
-            box.configure(height=1)
-        self.panel.relayout()
-
-    def _edit_list(self, i, part, value):
-        lists = self._lists()
-        if part is None:
-            del lists[i]
-        else:
-            lists[i][part] = value
-            if part == "show" and not value and lists[i]["rarity"] == "any":
-                lists[i]["rarity"] = "nmr"  # hiding a base type would hide its uniques too: only when asked for
-        self._change("filter_lists", lists)
-        self.frame.after(1, self._show_lists)  # not inside the menu's own callback
-
+    # changing a look -----------------------------------------------------------------
     def _row(self, parent, key, label, color):
         """One group: its name drawn like its usual drops, and a button for its colours and size."""
         row = tk.Frame(parent, bg=color, padx=4, pady=3)
@@ -2653,7 +2799,7 @@ class LootFilterView:
             self._close_editor()
             self._open_editor(key)
 
-    # saving ----------------------------------------------------------------------
+    # saving ----------------------------------------------------------------------------
     def _save(self):
         if not self._typed_all():  # a colour still being typed counts too
             self.status.config(text="Write colours as #rrggbb, for example #ff8800. Nothing was saved.", fg=WARN)
@@ -2666,63 +2812,70 @@ class LootFilterView:
             return
         self.saving = True
         self.status.config(text="Loading prices…" if wanted else "Loading item names…", fg=DIM)
+        cfg = self.app.config
+        settings = dict(looks=self._looks(), rules=self._rules(), small=bool(cfg.get("filter_small")),
+                        volume=self._volume(),
+                        limits=[self._price(key) for key in ("price_high", "price_mid")])
 
-        def work():
+        def work():  # in the background: with many rules the filters take a moment to make
             if wanted:
-                prices.refresh(everything=True)
+                try:
+                    prices.refresh(everything=True)
+                except Exception as err:
+                    raise lootfilter.FilterError("Could not load the prices. Nothing was saved: try again, or untick "
+                                                 "the highlight by prices.") from err
+                if not prices.exalted_per_divine:
+                    raise lootfilter.FilterError("Could not load the prices. Nothing was saved: try again, or untick "
+                                                 "the highlight by prices.")
             try:
-                return current_bases(self.app.cache_dir)
+                bases = current_bases(self.app.cache_dir)
             except Exception as err:  # the filter's own names are enough to go on
                 log.warning("Item names for the loot filter not loaded: %s", err)
-                return None
+                bases = None
+            return self._write(prices if wanted else None, bases, **settings)
 
-        def loaded(bases, err):
+        def saved(note, err):
             self.saving = False
+            if err:
+                log.warning("Loot filters not saved: %s", err)
             if not self.frame.winfo_exists():
                 return
-            if err or wanted and not prices.exalted_per_divine:
-                log.warning("Prices for the loot filter not loaded: %s", err)
-                self.status.config(text="Could not load the prices. Nothing was saved: try again, or untick the highlight "
-                                        "by prices.", fg=WARN)
+            if err:
+                self.status.config(text=str(err) if isinstance(err, (lootfilter.FilterError, OSError)) else
+                                   f"Could not save the filters: {err}", fg=WARN)
                 return
-            self._write(prices if wanted else None, bases)
+            self.status.config(text="Saved Nekoro 1 Soft to Nekoro 7 Uber plus. In game: Options > Game > Item Filter, "
+                                    f"press the reload button and choose one.{note}", fg=FG)
 
-        self.app.run_bg(work, loaded)
+        self.app.run_bg(work, saved)
 
-    def _write(self, prices, bases):
-        """Saves the filters; prices: None without the highlight by prices; bases: the trade site's base types now, None
-        when not known. One name the game does not know (renamed by a patch) would keep it from loading a filter."""
-        looks, lists, note = self._looks(), self._lists(), ""
-        try:
-            known, gone = lootfilter.known_names()[0], set()
-            if bases:
-                gone = lootfilter.gone_names(bases)
-                known = known - gone | bases
-                missing = sorted({e["name"] for e in lists if not e["class"]} - known)
-                if gone or missing:
-                    log.info("Not in the game any more, left out of the loot filters: %s", sorted(gone | set(missing)))
-                if missing:
-                    lists = [e for e in lists if e["class"] or e["name"] in known]
-                    note = f" Left out, the game has no such item now: {', '.join(missing)}."
-            own = lootfilter.list_blocks(lists, looks)
-            if prices:
-                rate = prices.exalted_per_divine
-                values = {name: value for name, value in prices.by_name.items()
-                          if prices.traded.get(name, 0) >= 1}  # hardly traded: the price says little (as in the rates)
-                high, mid = (n if unit == "div" else n / rate for n, unit in map(self._price, ("price_high", "price_mid")))
-                own += lootfilter.price_blocks(values, high, mid, known, looks)
-                note += f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
-            sounds = {look["sound"] for look in looks.values() if isinstance(look.get("sound"), str)} - {"none"}
-            folder = lootfilter.save(lootfilter.make(looks, bool(self.app.config.get("filter_small")), self._volume(), own,
-                                                     self._hidden(), bool(self.app.config.get("filter_keep_quality")), gone),
-                                     sounds=sorted(sounds))
-        except (lootfilter.FilterError, OSError) as e:
-            log.warning("Loot filters not saved: %s", e)
-            self.status.config(text=str(e), fg=WARN)
-            return
+    @staticmethod
+    def _write(prices, bases, looks, rules, small, volume, limits):
+        """Makes and saves the filters (no window code: this runs in the background); returns a note for the status.
+        prices: None without the highlight by prices; bases: the trade site's base types now, None when not known.
+        One name the game does not know (renamed by a patch) would keep it from loading a filter."""
+        known, gone, note = lootfilter.known_names()[0], set(), ""
+        if bases:
+            gone = lootfilter.gone_names(bases)
+            known = known - gone | bases
+        missing = sorted(k[5:] for k in rules if k.startswith("item:") and k[5:] not in known)
+        if gone or missing:
+            log.info("Not in the game any more, left out of the loot filters: %s", sorted(gone | set(missing)))
+        if missing:
+            note = f" Left out, the game has no such item now: {', '.join(missing)}."
+        own = ""
+        if prices:
+            rate = prices.exalted_per_divine
+            values = {name: value for name, value in prices.by_name.items()
+                      if prices.traded.get(name, 0) >= 1}  # hardly traded: the price says little (as in the rates)
+            high, mid = (n if unit == "div" else n / rate for n, unit in limits)
+            own += lootfilter.price_blocks(values, high, mid, known, looks)
+            note += f" Prices from {time.strftime('%H:%M', time.localtime(prices.full_at))}."
+        sounds = {look["sound"] for look in looks.values() if isinstance(look.get("sound"), str)} - {"none"}
+        folder = lootfilter.save(lootfilter.make(looks, small, volume, own, lootfilter.regions(rules, known), gone),
+                                 sounds=sorted(sounds))
         log.info("Loot filters saved: %s", folder)
-        self.status.config(text="Saved Nekoro 1 Soft to Nekoro 7 Uber plus. In game: Options > Game > Item Filter, press "
-                                f"the reload button and choose one.{note}", fg=FG)
+        return note
 
     def _open_folder(self):
         folder = lootfilter.game_folder()

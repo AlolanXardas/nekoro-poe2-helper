@@ -164,6 +164,8 @@ def parse_item(text):
         item.name = names[0]
         if item.rarity in ("Normal", "Gem", "Currency", "Unique") or len(names) == 1 and item.rarity == "Rare":
             item.base = names[-1]
+            if item.rarity == "Normal" and item.base.startswith("Superior "):  # normal items with quality
+                item.base = item.base[len("Superior "):]
 
     if item.base is None and (m := NO_CATEGORY_RE.search(item.name)):
         item.base = m.group()

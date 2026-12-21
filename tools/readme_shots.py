@@ -28,7 +28,10 @@ for name in ("stats.json", "items.json", "filters.json", "leagues.json", "league
     src = os.path.join(ROOT, "cache", name)
     if os.path.exists(src):
         shutil.copy(src, os.path.join(cache, name))
-json.dump({"discord_enabled": False, "client_log": "none"}, open(os.path.join(data, "config.json"), "w"))
+json.dump({"discord_enabled": False, "client_log": "none",
+           "filter_rules": {"other": {"state": "hide"}, "item:Ruby Charm": {"state": "highlight"},
+                            "weapons": {"state": "hide", "rarity": ["Normal", "Magic"]}, "uniques": {"state": "show"},
+                            "armour": {"state": "hide", "keep": ["quality"]}}}, open(os.path.join(data, "config.json"), "w"))
 labels = [label for _, label, _ in stash_regex.PRESETS]
 json.dump({"chosen": {labels[0]: 70, labels[3]: 30, labels[4]: 30}, "all": False},
           open(os.path.join(cache, "regex.json"), "w"))
@@ -181,7 +184,8 @@ def start():
         ("rates", [(lambda: app.panel._tool("rates"), 5000)]),
         ("regex", [(lambda: app.panel._tool("regex"), 600)]),
         ("search", [(search, 3000)]),
-        ("loot_filter", [(lambda: app.panel._tool("loot"), 3000)]),
+        ("loot_filter", [(lambda: app.loot_unfolded.update({"other", "Charms"}), 10),
+                         (lambda: app.panel._tool("loot"), 3000)]),
         ("settings", [(lambda: app.settings_open.update({"keys", "discord"}), 10),
                       (lambda: app.panel.show_tool("settings"), 800)]),
     ]

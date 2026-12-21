@@ -10,23 +10,9 @@ sys.path.insert(0, ROOT)
 
 from logging.handlers import RotatingFileHandler
 
+from nekoro.userdata import data_folder, only_copy, take_over
 
-def data_folder():
-    """Settings, cache and logs live next to the program; where that is not allowed (e.g. Program Files),
-    in %LOCALAPPDATA%/Nekoro PoE2 Helper instead."""
-    try:
-        probe = os.path.join(ROOT, ".write_test")
-        with open(probe, "w") as f:
-            f.write("ok")
-        os.remove(probe)
-        return ROOT
-    except OSError:
-        folder = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Nekoro PoE2 Helper")
-        os.makedirs(folder, exist_ok=True)
-        return folder
-
-
-DATA = data_folder()
+DATA = data_folder(ROOT)
 LOGS = os.path.join(DATA, "logs")
 os.makedirs(LOGS, exist_ok=True)
 fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
@@ -39,9 +25,15 @@ for handler in (activity, errors):
     logging.getLogger().addHandler(handler)
 logging.getLogger().setLevel(logging.INFO)
 
-mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "NekoroPoE2Helper")
-if ctypes.windll.kernel32.GetLastError() == 183:  # already running
+installed = os.environ.pop("NEKORO_INSTALL", "") == "1"  # started by Install.cmd: an older copy makes way
+old_folders = os.environ.pop("NEKORO_OLD", "").split("|")  # where the shortcuts pointed before
+mutex = only_copy(replace=installed)
+if not mutex:
+    if installed:
+        ctypes.windll.user32.MessageBoxW(None, "An older copy is still running. Quit it (right click its tray icon, "
+                                         "Quit), then run Install.cmd again.", "Nekoro PoE2 Helper", 0x40)
     sys.exit(0)
+taken = take_over(DATA, [ROOT, *old_folders])
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
 except Exception:
@@ -50,4 +42,6 @@ except Exception:
 from nekoro.ui import App  # noqa: E402
 
 logging.getLogger("nekoro").info("Started")
+if taken:
+    logging.getLogger("nekoro").info("Settings taken over from %s", taken)
 App(ROOT, DATA).run()

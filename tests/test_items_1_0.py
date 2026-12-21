@@ -101,6 +101,11 @@ assert ring(weak, kill) == {"8% increased Rarity of Items found": True, "Gain 20
 assert matcher.tiers["Gloves"]["prefix Hale"] == 9 and "Targes" in matcher.tiers and "Traps" in matcher.tiers
 
 
+# a normal item with quality is "Superior <base>": the trade site knows only the base (HTTP 400 on 2026-12-20)
+assert parse_item("Item Class: Body Armours\nRarity: Normal\nSuperior Monastic Garb\n--------\nQuality: +5% (augmented)\n"
+                  "--------\nItem Level: 79\n").base == "Monastic Garb"
+
+
 # runes and the other categories load also right after a currency-only load
 class Fake(Prices):
     def _fetch(self, kind):

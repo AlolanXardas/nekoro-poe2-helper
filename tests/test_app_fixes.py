@@ -47,6 +47,18 @@ with tempfile.TemporaryDirectory() as folder:
     for text in ("[]", '{"listings": ', ""):
         open(path, "w").write(text)
         assert ui.load_config(path)["listings"] == 10, text
+    # loot filter settings of 1.3 become rules, once
+    open(path, "w").write(json.dumps({"filter_hide": ["normal", "magic"], "filter_lists": [
+        {"name": "Ruby Charm", "class": False, "show": True, "rarity": "any"}]}))
+    config = ui.load_config(path)
+    assert config["filter_rules"]["armour"] == {"state": "hide", "rarity": ["Normal", "Magic"]}, config["filter_rules"]
+    assert config["filter_rules"]["item:Ruby Charm"] == {"state": "highlight"} and "filter_hide" not in config
+    saved = json.load(open(path))
+    assert "filter_lists" not in saved and saved["filter_rules"] == config["filter_rules"]
+    open(path, "w").write(json.dumps({"filter_hide": ["rares"], "filter_keep_quality": True}))
+    config = ui.load_config(path)
+    assert config["filter_rules"]["armour"] == {"state": "hide", "rarity": ["Rare"], "keep": ["quality", "sockets"]}
+    assert config["filter_rules"]["jewellery"] == {"state": "hide", "rarity": ["Rare"]} and "filter_keep_quality" not in config
     cache = os.path.join(folder, "stats.json")
     open(cache, "w").write('{"result": [')
     data.request_json = lambda url: {"result": []}

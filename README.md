@@ -28,7 +28,7 @@ when idle) and has no ads.
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/settings.png" width="380" alt="Settings"><br>Settings: keys and Discord status</td>
-    <td align="center"><img src="docs/screenshots/loot_filter.png" width="380" alt="Loot filter colours, sizes and sounds"><br>Loot filter: colours, sizes, sounds, prices</td>
+    <td align="center"><img src="docs/screenshots/loot_filter.png" width="380" alt="Loot filter: what to show, hide or highlight"><br>Loot filter: show, hide or highlight any item</td>
   </tr>
 </table>
 
@@ -64,7 +64,11 @@ Python Software Foundation). The program itself is plain, readable `.py` files, 
 own, which is why antivirus programs leave it alone.
 
 The program runs from the tray (the coin icon near the clock). Right click it for the menu.
-To remove it: quit it, run `Uninstall.cmd`, delete the folder.
+
+**Updating:** unpack the new version anywhere and run its `Install.cmd`. Your settings, loot filter looks and
+saved searches stay. Coming from 1.3.2 or older, delete the old folder only after that.
+
+To remove it: quit it, run `Uninstall.cmd`, delete the folder and `%LOCALAPPDATA%\Nekoro PoE2 Helper`.
 
 ## Features
 
@@ -103,14 +107,18 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
   values, press Copy, then paste with Ctrl+V into the search box of your stash or a vendor. Save a regex
   under a name (also one you typed or found on a website) and copy it again with one click.
 - **Loot filter.** Makes your own version of [NeverSink's filter](https://www.filterblade.xyz) and saves it straight
-  into the game's filter folder, in all 7 strictness versions: *Nekoro 1 Soft* to *Nekoro 7 Uber plus*. Pick a preset
-  (*Nekoro*, *NeverSink* or *PoE*, which looks like the game without a filter) and change what you like in it: colours
-  (text, background, border), text size and sound (the game's own, or an mp3 or wav file) for each group of items. One
-  volume sets all sounds. Items and stacks worth a lot are highlighted by their poe.ninja price at the moment you
-  save; chosen items or item classes can always be shown or hidden, normal, magic or rare equipment can be hidden (if
-  you like, except pieces with quality or sockets), and hidden items can be shown in small text instead. Your other
-  filters are not touched. In game, pick one in Options > Game > Item Filter, and press the reload button there after
-  every change.
+  into the game's filter folder, in all 7 strictness versions: *Nekoro 1 Soft* to *Nekoro 7 Uber plus*. The *Items*
+  tab is a table of every kind of item, from currency to rings: each category with its classes, each class with its
+  items (long ones like body armours through *Find*). Every row has an *Action*: *Default* (the strictness version
+  decides), *Show*, *Highlight* (your own look, sound, beam and map icon) or *Hide*, and the most specific row wins,
+  so you can hide all flasks and charms yet highlight every Ruby Charm. *Rarity* limits the action to some rarities,
+  and *Except* lets a Hide leave items with quality or sockets in sight (to sell them for currency), for example
+  only armour with quality. Items and stacks worth a lot are highlighted by their poe.ninja price at the moment you
+  save, and hidden items can be shown in small text instead. The *Looks* tab has three presets (*Nekoro*,
+  *NeverSink* and *PoE*, which looks like the game without a filter) where you change colours (text, background,
+  border), text size and sound (the game's own, or an mp3 or wav file) of each group of items; one volume sets all
+  sounds. Your other filters are not touched. In game, pick one in Options > Game > Item Filter, and press the
+  reload button there after every change.
 - **Discord status** (off by default, turn it on in Settings). Shows *Playing Path of Exile 2*, your
   class or ascendancy with its picture, level, and area (act, map, hideout). Your character name and
   your account name (so friends can add you) are shown only if you turn them on in Settings, after
@@ -151,9 +159,9 @@ mouse on one to see its name. New tools go there, not on new shortcuts.
 
 ## Files it makes
 
-`config.json` (settings), `presets.json` (your saved market searches and regexes), `cache\` (trade site data, refreshed daily) and `logs\` (what the program
-did, useful when something goes wrong), all in the program's folder. If that folder cannot be written
-to, they go to `%LOCALAPPDATA%\Nekoro PoE2 Helper` instead.
+In `%LOCALAPPDATA%\Nekoro PoE2 Helper`: `config.json` (settings), `presets.json` (your saved market searches and
+regexes), `cache\` (trade site data, refreshed daily) and `logs\` (what the program did, useful when something
+goes wrong). Run from source, it keeps them in its own folder.
 
 ## For developers
 

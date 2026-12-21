@@ -10,6 +10,7 @@ import uuid
 
 FILES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "filters")
 NEKORO_LOOK = os.path.join(os.path.dirname(FILES), "nekoro_look.json")  # made by tools/save_nekoro_look.py
+ITEM_CLASSES = os.path.join(os.path.dirname(FILES), "item_classes.json")  # made by tools/update_item_classes.py
 MARK = "# Made with Nekoro PoE2 Helper"  # first line of every file saved here
 # NeverSink's file, its name there, the name in the game's list (which cuts off names longer than about 18 letters)
 VERSIONS = [("0-soft", "Soft", "Nekoro 1 Soft"), ("1-regular", "Regular", "Nekoro 2 Regular"),
@@ -30,26 +31,26 @@ SMALL_SIZE, SMALL_ALPHA = 28, 180  # hidden items shown instead: smaller than th
 SIZES = (18, 22, 25, 28, 32, 35, 38, 40, 42, 45)  # offered; the game takes 1 to 45
 # key, label, NeverSink's usual look in this group (text, background, border; None: no background or border; size)
 GROUPS = [
-    ("top", "Most valuable drops", ("#ff0000", "#ffffff", "#ff0000", 45)),
+    ("top", "Most Valuable", ("#ff0000", "#ffffff", "#ff0000", 45)),
     ("currency", "Currency", ("#000000", "#f5695a", "#000000", 42)),
-    ("currency_low", "Cheap currency and runes", ("#dcaf84", None, "#dcaf84", 38)),
-    ("sockets", "Runes and soul cores", ("#000000", "#f5695a", "#000000", 42)),
+    ("currency_low", "Cheap Currency", ("#dcaf84", None, "#dcaf84", 38)),
+    ("sockets", "Socketables", ("#000000", "#f5695a", "#000000", 42)),
     ("uniques", "Uniques", ("#000000", "#bc6025", "#000000", 42)),
-    ("uniques_low", "Cheap uniques", ("#bc6025", "#350d0d", "#bc6025", 42)),
+    ("uniques_low", "Cheap Uniques", ("#bc6025", "#350d0d", "#bc6025", 42)),
     ("waystones", "Waystones", ("#000000", "#c8c8c8", "#c8c8c8", 40)),
-    ("waystones_low", "Low tier waystones", ("#ffffff", "#141400", "#c8c8c8", 40)),
-    ("fragments", "Tablets, fragments, keys", ("#000000", "#dc00ff", "#000000", 42)),
+    ("waystones_low", "Low Waystones", ("#ffffff", "#141400", "#c8c8c8", 40)),
+    ("fragments", "Endgame", ("#000000", "#dc00ff", "#000000", 42)),
     ("gems", "Gems", ("#14f0f0", None, "#14f0f0", 42)),
     ("jewels", "Jewels", ("#dcdc00", "#4b4b00", "#dcdc00", 42)),
-    ("special", "Special equipment", ("#00f0be", "#004b1e", "#00f0be", 42)),
-    ("quality", "Equipment with quality or sockets", ("#c8c8c8", None, "#b4b4b4", 38)),
-    ("rares", "Rare equipment", ("#ffff77", "#141400", None, 40)),
-    ("magic", "Magic equipment", ("#8888ff", None, None, 38)),
-    ("normal", "Normal equipment", ("#c8c8c8", None, None, 38)),
-    ("flasks", "Flasks and charms", ("#8888ff", "#0a3c28", "#646464", 40)),
-    ("materials", "Verisium, metals, hides", ("#000000", "#4682e1", "#000000", 42)),
+    ("special", "Special Equipment", ("#00f0be", "#004b1e", "#00f0be", 42)),
+    ("quality", "Quality Equipment", ("#c8c8c8", None, "#b4b4b4", 38)),
+    ("rares", "Rare Equipment", ("#ffff77", "#141400", None, 40)),
+    ("magic", "Magic Equipment", ("#8888ff", None, None, 38)),
+    ("normal", "Normal Equipment", ("#c8c8c8", None, None, 38)),
+    ("flasks", "Flasks", ("#8888ff", "#0a3c28", "#646464", 40)),
+    ("materials", "Crafting Materials", ("#000000", "#4682e1", "#000000", 42)),
     ("gold", "Gold", ("#ffffff", None, "#ffffff", 40)),
-    ("small", "Hidden items", ("#c8c8c8", "#141400", None, SMALL_SIZE)),
+    ("small", "Hidden Items", ("#c8c8c8", "#141400", None, SMALL_SIZE)),
 ]
 # labels of the blocks the program adds itself: their look and their actions (a sound, a beam, a map icon)
 OWN_GROUPS = [
@@ -65,13 +66,6 @@ SOUNDS = range(1, 17)  # the game's built-in alert sounds
 DEFAULT_VOLUME = 20  # percent; 100 is NeverSink's 300, the loudest the game allows
 MAX_VOLUME = 300
 MAX_STACK = 20  # cheaper items are also highlighted in stacks up to this size that are worth enough together
-RARITIES = [("any", "Any rarity", ""), ("nmr", "Normal, magic, rare", "Normal Magic Rare"),
-            ("nm", "Normal, magic", "Normal Magic"), ("normal", "Normal", "Normal"), ("magic", "Magic", "Magic"),
-            ("rare", "Rare", "Rare"), ("unique", "Unique", "Unique")]
-NO_RARITY = {"Augment", "Expedition Logbook", "Incubators", "Omen", "Pinnacle Keys", "Skill Gems",
-             "Stackable Currency", "Support Gems", "Vault Keys", "Wombgifts"}  # item classes without rarities
-HIDEABLE = [("normal", "Normal"), ("magic", "Magic"), ("rares", "Rare")]  # group of equipment, its rarity in the filter
-EQUIPMENT = ("normal", "magic", "rares", "quality")  # groups whose items of a rarity can be hidden
 NOT_OFFERED = {"Quest Items", "Instance Local Items"}
 UNCUT_RE = re.compile(r"(Uncut \w+ Gem) \(Level (\d+)\)")  # poe.ninja's name; the filter asks for GemLevel
 # the filter's own $type names (the longest match counts) -> group
@@ -247,26 +241,6 @@ def small(body, look=None):
     return restyle(body, look or {})
 
 
-def equipment(source):
-    """The item classes NeverSink hides as rare equipment: no flasks, charms, jewels or waystones."""
-    m = re.search(r"^Hide [^\n]*\$type->hidelayer \$tier->raresendgame\b[^\n]*\n(?:[ \t]+[^\n]*\n)*?[ \t]+Class == ([^\n]*)",
-                  source, re.M)
-    return re.findall(r'"([^"]+)"', m.group(1)) if m else []
-
-
-def only(body, rarity, classes):
-    """(the block for its items of this rarity and these item classes, or "" for none; does it match other classes too)."""
-    m = re.search(r"^[ \t]+Class (==)?([^\n]*)\n", body, re.M)
-    named = re.findall(r'"([^"]+)"', m.group(2)) if m else []
-    kept = [c for c in classes if not m or (c in named if m.group(1) else any(n in c for n in named))]
-    if not kept or rarities(body) and rarity not in rarities(body):
-        return "", True
-    if m:
-        body = body[:m.start()] + body[m.end():]
-    line = "\tClass == " + " ".join(f'"{c}"' for c in kept) + "\n"
-    return line + with_rarity(body, rarity), not (m and m.group(1) and set(named) <= set(classes))
-
-
 def hide(head, body):
     """A Hide block with the conditions of this one."""
     lines = [l for l in body.splitlines() if l.split() and l.split()[0] not in (*ACTIONS, "SetTextColor")]
@@ -339,25 +313,18 @@ def usual_text(key, look):
     return rgb(GAME_TEXT.get(key, "#c8c8c8") if look.get("text") == GAME else LOOKS[key][0])
 
 
-def clean_lists(lists):
-    """The always show / always hide entries from config.json: {"name", "class": is it an item class, "show", "rarity":
-    a key of RARITIES or None for items without one}."""
-    out = []
-    for entry in lists if isinstance(lists, list) else ():
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and re.fullmatch(r'[^"\n]+', entry["name"]):
-            rarity = entry.get("rarity") if entry.get("rarity") in [r for r, _, _ in RARITIES] else None
-            out.append({"name": entry["name"], "class": bool(entry.get("class")), "show": bool(entry.get("show")),
-                        "rarity": rarity})
-    return out
+_KNOWN = []
 
 
 def known_names():
     """(base types, item classes) NeverSink's filter names: the game surely knows them."""
-    bases, classes = set(), set()
-    for source, _, _ in VERSIONS:
-        for what, names in re.findall(r"^[ \t]+(BaseType|Class) == ([^\n]*)", _read(source + ".filter"), re.M):
-            (bases if what == "BaseType" else classes).update(re.findall(r'"([^"]+)"', names))
-    return bases, classes - NOT_OFFERED
+    if not _KNOWN:
+        bases, classes = set(), set()
+        for source, _, _ in VERSIONS:
+            for what, names in re.findall(r"^[ \t]+(BaseType|Class) == ([^\n]*)", _read(source + ".filter"), re.M):
+                (bases if what == "BaseType" else classes).update(re.findall(r'"([^"]+)"', names))
+        _KNOWN.append((frozenset(bases), frozenset(classes - NOT_OFFERED)))
+    return set(_KNOWN[0][0]), set(_KNOWN[0][1])
 
 
 def gone_names(current):
@@ -384,6 +351,372 @@ def without(source, gone):
     return BLOCK.sub(change, source) if gone else source
 
 
+# --- what is shown: the categories of the Items tab and the user's rules for them ----------------------------------
+STATES = [("neversink", "Default"), ("show", "Show"), ("highlight", "Highlight"), ("hide", "Hide")]
+RARITY_ORDER = ("Normal", "Magic", "Rare", "Unique")
+EQUIPMENT_LOOK = {"Normal": "normal", "Magic": "magic", "Rare": "rares"}  # Show: the look of equipment by rarity
+KEEPS = {"quality": "Quality", "sockets": "Sockets"}  # what a Hide can leave shown: rule "keep", filter condition
+
+
+class Node:
+    """A category of the Items tab. `holds`: ("class", names) whole item classes, ("group", name) a group of
+    item_classes.json, ("pattern", texts) base types with a text in them (uncut gems: the filter asks for their level
+    apart), ("unique",) every unique, or None: what its children hold. `rarities`: those a rule can be limited to (a
+    rule always leaves uniques out: they have their own row). `look`: the group whose look Show gives (None: by rarity).
+    `keeps`: keys of KEEPS a Hide can leave shown (items with quality or sockets, for the vendor)."""
+
+    def __init__(self, key, label, holds=None, look=None, rarities=None, children=(), equipment=False, keeps=()):
+        self.key, self.label, self.holds, self.look = key, label, holds, look
+        self.rarities, self.children, self.equipment, self.parent = rarities, list(children), equipment, None
+        self.keeps = tuple(keeps)
+
+    def depth(self):
+        return 1 + (self.parent.depth() if self.parent else 0)
+
+    def leaves(self):
+        return [self] if not self.children else [leaf for child in self.children for leaf in child.leaves()]
+
+
+def _classes(names, **kw):
+    return [Node(name, name, ("class", name), **kw) for name in names]
+
+
+NMR = ("Normal", "Magic", "Rare")
+TREE = [  # labels in title case without "and" or commas (the user's wish)
+    Node("currency", "Currency", look="currency_low", children=[
+        Node("orbs", "Orbs", ("group", "orbs")),
+        Node("essences", "Essences", ("group", "essences")),
+        Node("omens", "Omens", ("class", "Omen")),
+        Node("catalysts", "Catalysts", ("group", "catalysts")),
+        Node("emotions", "Liquid Emotions", ("group", "emotions")),
+        Node("abyss", "Abyss Bones", ("group", "abyss")),
+        Node("runes", "Runes", ("group", "runes")),
+        Node("soul_cores", "Soul Cores", ("group", "soul_cores")),
+        Node("socketables", "Socketables", ("group", "socketables"))]),
+    Node("uniques", "Uniques", ("unique",), look="uniques_low"),
+    Node("gems", "Gems", look="gems", children=[
+        Node("uncut_skill", "Uncut Skill Gems", ("pattern", "Uncut Skill Gem")),
+        Node("uncut_spirit", "Uncut Spirit Gems", ("pattern", "Uncut Spirit Gem")),
+        Node("uncut_support", "Uncut Support Gems", ("pattern", "Uncut Support Gem")),
+        Node("lineage_gems", "Lineage Gems", ("group", "lineage_gems"))]),
+    Node("maps", "Endgame", look="fragments", children=[
+        Node("waystones", "Waystones", ("class", "Waystones"), look="waystones_low"),
+        Node("tablets", "Tablets", ("group", "tablets")),
+        Node("fragments", "Fragments", ("group", "fragments")),
+        Node("keys", "Keys", ("class", "Pinnacle Keys", "Vault Keys")),
+        Node("expedition", "Expedition", ("group", "expedition")),
+        Node("trials", "Trials", ("group", "trials")),
+        Node("wombgifts", "Wombgifts", ("class", "Wombgifts"))]),
+    Node("weapons", "Weapons", rarities=NMR, equipment=True, keeps=tuple(KEEPS), children=_classes([
+        "Bows", "Crossbows", "Daggers", "Flails", "One Hand Axes", "One Hand Maces", "One Hand Swords", "Quarterstaves",
+        "Sceptres", "Spears", "Staves", "Talismans", "Traps", "Two Hand Axes", "Two Hand Maces", "Two Hand Swords",
+        "Wands"])),
+    Node("armour", "Armour", rarities=NMR, equipment=True, keeps=tuple(KEEPS), children=_classes([
+        "Body Armours", "Helmets", "Gloves", "Boots", "Bucklers", "Crest Shields", "Targes", "Tower Shields", "Foci",
+        "Quivers"])),
+    Node("jewellery", "Jewellery", rarities=NMR, equipment=True, children=_classes(["Amulets", "Rings", "Belts"])),
+    Node("jewels", "Jewels", ("class", "Jewels"), look="jewels", rarities=("Magic", "Rare")),
+    Node("other", "Other", children=[
+        *_classes(["Life Flasks", "Mana Flasks", "Charms"], look="flasks", rarities=("Normal", "Magic"),
+                  keeps=("quality",)),
+        Node("materials", "Crafting Materials", ("group", "materials"), look="materials"),  # Verisium, Bloodvials...
+        Node("gold", "Gold", ("group", "gold"), look="gold")]),
+]
+NODES = {}
+
+
+def _index(nodes, parent=None):
+    """Children take what their parent sets and they do not."""
+    for node in nodes:
+        NODES[node.key] = node
+        if parent:
+            node.parent = parent
+            node.rarities, node.look = node.rarities or parent.rarities, node.look or parent.look
+            node.equipment, node.keeps = node.equipment or parent.equipment, node.keeps or parent.keeps
+        _index(node.children, node)
+
+
+_index(TREE)
+_ITEMS = {}
+
+
+def item_data():
+    """{"classes": {class: [base types]}, "groups": {group: [base types]}} (assets/item_classes.json), and "class_of"
+    and "leaf_of": {base type: its class, its category key}."""
+    if not _ITEMS:
+        with open(ITEM_CLASSES, encoding="utf-8") as f:
+            _ITEMS.update(json.load(f))
+        _ITEMS["class_of"] = {name: c for c, names in _ITEMS["classes"].items() for name in names}
+        _ITEMS["leaf_of"] = {name: leaf.key for node in TREE for leaf in node.leaves() for name in names_in(leaf)}
+    return _ITEMS
+
+
+def names_in(node):
+    """The base types a category holds (none for uniques and uncut gems: the filter cannot list those by name)."""
+    if node.holds is None:
+        return [name for child in node.children for name in names_in(child)]
+    kind, *what = node.holds
+    data = item_data()
+    if kind == "class":
+        return [name for c in what for name in data["classes"].get(c, [])]
+    return list(data["groups"].get(what[0], [])) if kind == "group" else []
+
+
+def leaf_of(name):
+    """The category an item belongs to, or None."""
+    key = item_data()["leaf_of"].get(name)
+    return NODES[key] if key else None
+
+
+def class_of(name):
+    return item_data()["class_of"].get(name)
+
+
+def clean_rules(rules):
+    """The rules from config.json: {category key or "item:<base type>": {"state": a key of STATES, "rarity": [rarities]
+    (left out: all the category's), "keep": [keys of KEEPS] (a Hide only)}}, without what is not known."""
+    out = {}
+    for key, rule in (rules.items() if isinstance(rules, dict) else ()):
+        if not isinstance(rule, dict) or rule.get("state") not in dict(STATES):
+            continue
+        node = NODES.get(key)
+        if node is None and not (key.startswith("item:") and re.fullmatch(r'[^"\n]+', key[5:])):
+            continue
+        node = node or leaf_of(key[5:]) or Node("", "")
+        allowed, rarity, keep = node.rarities or (), rule.get("rarity"), rule.get("keep")
+        kept = {"state": rule["state"]}
+        if isinstance(rarity, list) and allowed and set(rarity) < set(allowed) and rarity:
+            kept["rarity"] = [r for r in allowed if r in rarity]
+        if rule["state"] == "hide" and isinstance(keep, list) and any(k in keep for k in node.keeps):
+            kept["keep"] = [k for k in node.keeps if k in keep]
+        out[key] = kept
+    return out
+
+
+def describe(rule):
+    """The rule in words: "Hide", "Hide normal, magic"."""
+    text = dict(STATES)[rule["state"]]
+    return text + (" " + ", ".join(r.lower() for r in rule["rarity"]) if rule.get("rarity") else "")
+
+
+def rules_from_old(hidden, lists, keep=False):
+    """The rules for the settings of 1.3 and older: "Hide equipment" (keys normal, magic, rares), "Do not hide equipment
+    with quality or sockets" (keep) and the "Always show or hide" list ({"name", "class", "show", "rarity"})."""
+    old = {"any": NMR, "nmr": NMR, "nm": ("Normal", "Magic"), "normal": ("Normal",), "magic": ("Magic",),
+           "rare": ("Rare",), "unique": ()}
+    rules = {}
+    rarity = [r for k, r in (("normal", "Normal"), ("magic", "Magic"), ("rares", "Rare"))
+              if k in (hidden if isinstance(hidden, list) else ())]
+    for key in ("weapons", "armour", "jewellery") if rarity else ():
+        rules[key] = {"state": "hide", "rarity": rarity, "keep": list(KEEPS) if keep else []}
+    for entry in lists if isinstance(lists, list) else ():
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            continue
+        if entry.get("class"):
+            key = next((n.key for n in NODES.values() if n.holds == ("class", entry["name"])), None)
+        else:
+            key = "item:" + entry["name"]
+        wanted = old.get(entry.get("rarity"), NMR)
+        if key and wanted:
+            rules[key] = {"state": "highlight" if entry.get("show") else "hide", "rarity": list(wanted)}
+    return clean_rules(rules)
+
+
+class Region:
+    """Items one rule applies to, as filter conditions: `classes` (Class ==), `bases` (BaseType ==), `patterns`
+    (BaseType containing a text) or `unique`, and `rarities` (None: any). `keep`: words of KEEPS whose items a Hide
+    leaves out; `extra`: more conditions (a Show of those items)."""
+
+    def __init__(self, state, rank, rarities=None, look=None, classes=(), bases=(), patterns=(), unique=False,
+                 equipment=False, key="", inside=(), keep=(), extra=()):
+        self.state, self.rank, self.rarities, self.look = state, rank, rarities, look
+        self.key, self.inside = key, set(inside)  # its rule's key; that and every category it is in
+        self.top = False  # a Highlight no more specific rule overlaps: written once at the top of the filter
+        self.classes, self.bases, self.patterns, self.unique = tuple(classes), tuple(bases), tuple(patterns), unique
+        self.equipment, self.keep, self.extra = equipment, tuple(keep), tuple(extra)
+
+
+def _parts(node, known, filter_classes):
+    """(classes, bases, patterns, unique) a category holds; classes the filter does not name are listed by base type."""
+    if node.holds is None:
+        parts = [_parts(child, known, filter_classes) for child in node.children]
+        return ([c for p in parts for c in p[0]], [b for p in parts for b in p[1]], [t for p in parts for t in p[2]],
+                any(p[3] for p in parts))
+    kind, *what = node.holds
+    if kind == "unique":
+        return [], [], [], True
+    if kind == "pattern":
+        return [], [], list(what), False
+    if kind == "class":
+        classes = [c for c in what if c in filter_classes]
+        bases = [b for c in what if c not in filter_classes for b in item_data()["classes"].get(c, [])]
+    else:
+        classes, bases = [], names_in(node)
+    return classes, [b for b in bases if known is None or b in known], [], False
+
+
+def regions(rules, known=None, filter_classes=None):
+    """The rules as Regions, the most specific first (the first one that fits an item decides). `known`: base types the
+    game knows (others are left out: one unknown name keeps the game from loading the filter)."""
+    rules = clean_rules(rules)
+    filter_classes = known_names()[1] if filter_classes is None else filter_classes
+
+    def ruled_above(node):
+        node = node.parent if node else None
+        while node:
+            if rules.get(node.key, {}).get("state", "neversink") != "neversink":
+                return True
+            node = node.parent
+        return False
+
+    out = []
+    for key, rule in rules.items():
+        if key.startswith("item:"):
+            name, leaf = key[5:], leaf_of(key[5:])
+            if known is not None and name not in known or leaf is None:
+                continue
+            node, rank, targets = leaf, 0, [(leaf, ([], [name], [], False))]
+            above = rules.get(leaf.key, {}).get("state", "neversink") != "neversink" or ruled_above(leaf)
+            inside = {key, leaf.key}
+        else:
+            node = NODES[key]
+            rank, above, inside = 100 - node.depth(), ruled_above(node), {key}
+            kinds = {}  # its classes by what they differ in (Other: flasks with rarities, gold without)
+            for leaf in node.leaves():
+                kinds.setdefault((leaf.rarities, leaf.look, leaf.equipment, leaf.keeps), []).append(leaf)
+            targets = []
+            for leaves in kinds.values():
+                parts = [_parts(leaf, known, filter_classes) for leaf in leaves]
+                targets.append((leaves[0], ([c for p in parts for c in p[0]], [b for p in parts for b in p[1]],
+                                            [t for p in parts for t in p[2]], any(p[3] for p in parts))))
+        up = node.parent
+        while up:
+            inside.add(up.key)
+            up = up.parent
+        if rule["state"] == "neversink" and not above:
+            continue  # nothing to undo
+        for leaf, (classes, bases, patterns, unique) in targets:
+            rarities = tuple(rule.get("rarity") or leaf.rarities or ()) or None
+            keep = tuple(KEEPS[k] for k in rule.get("keep", ()) if k in leaf.keeps)
+            looks = [(rule["state"], rarities, leaf.look, ())]
+            if rule["state"] == "show" and leaf.look is None:  # equipment: the look of its rarity
+                looks = [("show", (r,), EQUIPMENT_LOOK[r], ()) for r in rarities]
+            # a Hide that keeps items with quality or sockets shows them first (also where NeverSink hides them)
+            looks[:0] = [("show", rarities, "quality" if leaf.equipment else leaf.look, (f"{word} >= 1",))
+                         for word in keep]
+            for state, rarity, look, extra in looks:
+                for kind in ("classes", "bases", "patterns", "unique"):
+                    what = {"classes": classes, "bases": bases, "patterns": patterns, "unique": unique}[kind]
+                    if what:
+                        out.append(Region(state, rank, rarity, look, equipment=leaf.equipment, key=key, inside=inside,
+                                          keep=keep if state == "hide" else (), extra=extra, **{kind: what}))
+    out.sort(key=lambda r: r.rank)
+    for i, region in enumerate(out):
+        region.top = region.state == "highlight" and not any(region.key in e.inside and e.key != region.key
+                                                              for e in out[:i])
+    return out
+
+
+def top_blocks(rules, looks):
+    """The Highlights written once at the top (Region.top)."""
+    return "".join(own_block("always", intersect("\tRarity Unique\n" if region.unique else "", region), looks)
+                   for region in rules if region.top)
+
+
+_LINE = re.compile(r"^[ \t]+(\w+)\b[ \t]*(.*?)[ \t]*$")
+
+
+def _names(rest):
+    """(exact, [names]) of a Class or BaseType condition; None for an operator this does not know."""
+    m = re.fullmatch(r'(==)?[ \t]*((?:"[^"]*"[ \t]*)+)', rest)
+    return (bool(m.group(1)), re.findall(r'"([^"]+)"', m.group(2))) if m else None
+
+
+def _quoted(names):
+    return " ".join(f'"{n}"' for n in names)
+
+
+def _zero_ok(rest):
+    """Can an item with 0 match this Quality or Sockets condition."""
+    m = re.fullmatch(r"(==|=|>=|<=|<|>)?[ \t]*(\d+)", rest)
+    if not m:
+        return True
+    sign, n = m.group(1) or "==", int(m.group(2))
+    return {"==": n == 0, "=": n == 0, ">=": n <= 0, ">": False, "<=": True, "<": n > 0}[sign]
+
+
+def intersect(body, region, keep=()):
+    """The conditions of a block narrowed to the region's items ([lines] without the actions), or None when none of its
+    items is in the region. `keep` (words of KEEPS, for a Hide): items with quality or sockets are left out."""
+    lines, cls, base, rarity = [], None, None, None
+    for line in body.splitlines():
+        m = _LINE.match(line)
+        if not m or m.group(1).startswith("#") or m.group(1) in (*ACTIONS, "SetTextColor", "Continue"):
+            continue
+        word, rest = m.groups()
+        if word in ("Class", "BaseType"):
+            parsed = _names(rest)
+            if parsed is None:
+                return None
+            if word == "Class":
+                cls = parsed
+            else:
+                base = parsed
+        elif word == "Rarity":
+            if not re.fullmatch(r"(\w+ ?)+", rest):
+                return None
+            rarity = rest.split()
+        else:
+            lines.append(f"{word} {rest}".rstrip())
+    fits = lambda value, cond: value in cond[1] if cond[0] else any(s in value for s in cond[1])
+    if region.unique and (rarity is None or "Unique" not in rarity):
+        return None  # NeverSink always asks for uniques by rarity
+    if region.classes:
+        kept = [c for c in region.classes if cls is None or fits(c, cls)]
+        if not kept:
+            return None
+        if base and base[0]:  # only the names of these classes (a shorter copy, none for a block of others)
+            names = [b for b in base[1] if class_of(b) in kept]
+            if not names:
+                return None
+            base = (True, names)
+        cls = (True, kept)
+    elif region.bases:
+        def fits_class(name):  # a class the filter does not name cannot be in its list of classes
+            c = class_of(name)
+            return cls is None or c is not None and fits(c, cls)
+
+        kept = [b for b in region.bases if (base and base[0] and b in base[1]) or (
+            (base is None or not base[0] and fits(b, base)) and fits_class(b))]
+        if not kept:
+            return None
+        base = (True, kept)
+    elif region.patterns:
+        if base is None:
+            base = (False, list(region.patterns))
+        elif base[0]:
+            base = (True, [n for n in base[1] if any(p in n for p in region.patterns)])
+        else:
+            base = (False, sorted({p for p in region.patterns if any(s in p for s in base[1])}
+                                  | {s for s in base[1] if any(p in s for p in region.patterns)}))
+        if not base[1]:
+            return None
+    wanted = ("Unique",) if region.unique else region.rarities
+    if wanted:
+        rarity = [r for r in RARITY_ORDER if r in wanted and (rarity is None or r in rarity)]
+        if not rarity:
+            return None
+    for word in keep:
+        if any(l.split()[0] == word and not _zero_ok(l.split(None, 1)[1]) for l in lines):
+            return None
+        lines = [l for l in lines if l.split()[0] != word] + [f"{word} 0"]
+    lines += region.extra
+    head = [f"Class {'== ' if cls[0] else ''}{_quoted(cls[1])}"] if cls else []
+    head += [f"BaseType {'== ' if base[0] else ''}{_quoted(base[1])}"] if base else []
+    head += [f"Rarity {' '.join(rarity)}"] if rarity else []
+    return head + lines
+
+
 def own_block(key, conditions, looks):
     """A Show block of the program's own, in the look of its group."""
     text, back, border, size = LOOKS[key]
@@ -393,20 +726,6 @@ def own_block(key, conditions, looks):
         body += f"\t{name} {' '.join(map(str, rgb(color)))} 255\n"
     look = looks.get(key, {})
     return f"Show # Nekoro {key}\n{restyle(body + actions, look, usual_text(key, look))}\n"
-
-
-def list_blocks(lists, looks):
-    """Always show / always hide. Single items stand before item classes, and Show before Hide, so "show this ring"
-    works together with "hide all rings"."""
-    out = []
-    for entry in sorted(clean_lists(lists), key=lambda e: (e["class"], not e["show"])):
-        conditions = [f'{"Class" if entry["class"] else "BaseType"} == "{entry["name"]}"']
-        rarity = next((words for key, _, words in RARITIES if key == entry["rarity"]), "")
-        if rarity:
-            conditions.append(f"Rarity {rarity}")
-        out.append(own_block("always", conditions, looks) if entry["show"] else
-                   "Hide # Nekoro always\n" + "".join(f"\t{c}\n" for c in conditions) + "\n")
-    return "".join(out)
 
 
 def price_blocks(values, high, mid, names, looks):
@@ -431,14 +750,14 @@ def price_blocks(values, high, mid, names, looks):
     return "".join(out)
 
 
-def build(source, looks=None, show_hidden=False, volume=100, own="", hidden=(), keep=False):
+def build(source, looks=None, show_hidden=False, volume=100, own="", rules=()):
     """The filter text with the groups' looks ({group key: look}, see restyle), hidden items shown small, every sound at
-    `volume` percent, and the program's own blocks (`own`) first: the game takes the first block that fits an item.
-    `hidden`: keys of HIDEABLE, equipment of these rarities is hidden like what NeverSink hides; with `keep` not what has
-    quality or sockets: that stays as without `hidden`, in the look of its own group."""
+    `volume` percent, the program's own blocks (`own`) first, and the user's `rules` (Regions, the most specific first).
+    The game takes the first block that fits an item, so each rule is written just before every block of NeverSink's
+    that it changes, as a copy of it for the rule's items only: Hide before what NeverSink shows (not its most valuable
+    drops and special equipment), Show before what it hides, Highlight
+    before everything, and NeverSink (a rule that undoes one of a wider category) as the block itself."""
     looks = clean_looks(looks)
-    hidden = [rarity for key, rarity in HIDEABLE if key in hidden]
-    classes = equipment(source)
     plain = any(GAME in look.values() for look in looks.values())
 
     def shrunk(head, body):
@@ -451,46 +770,75 @@ def build(source, looks=None, show_hidden=False, volume=100, own="", hidden=(), 
             body = restyle(body, look, usual_text(key, look))
         return f"Show{head}\n{set_sound(body, look, volume)}"
 
-    def change(m):
-        kind, head, body = m.groups()
+    def change(kind, head, body):
         key = group_of(kind, head, body)
         if key is None:
             if plain and is_decorator(body):  # or its colours would stay on the items the game is to draw
                 body = restyle(body, dict.fromkeys((*PARTS, "size"), GAME))
             return f"{kind}{head}\n{set_sound(body, {}, volume)}"
-        if key == "small" and show_hidden:
-            return shrunk(head, body)
-        out, left = [], rarities(body)
-        if key in (*EQUIPMENT, "small"):
-            for rarity in hidden:
-                part, others = only(body, rarity, classes)
-                if part and keep and key == "quality":
-                    continue
-                if part:
-                    if keep:  # asked for like NeverSink does; what 0 means for items that cannot have any is not known
-                        for line in ("\tQuality >= 1\n", "\tSockets > 0\n"):
-                            out.append(f"{kind}{head}\n{set_sound(line + part, {}, volume)}" if key == "small" else
-                                       styled("quality", head, line + part))
-                    out.append(shrunk(head, part) if show_hidden else hide(head, part))
-                if not others and rarity in left:
-                    left.remove(rarity)
         if key == "small":
-            return "\n".join([*out, m.group()])
-        if not left and rarities(body):  # all of it is hidden
-            return "\n".join(out)
-        if key == "normal" and left == ["Normal", "Magic"] and (looks.get("normal") or looks.get("magic")):
-            out += [styled(k, head, with_rarity(body, r)) for k, r in HIDEABLE[:2]]
-        else:
-            if left != rarities(body):
-                body = with_rarity(body, " ".join(left))
-                key = "magic" if key == "normal" and left == ["Magic"] else key
-            out.append(styled(key, head, body))
-        return "\n".join(out)
+            return shrunk(head, body) if show_hidden else f"{kind}{head}\n{set_sound(body, {}, volume)}"
+        if key == "normal" and rarities(body) == ["Normal", "Magic"] and (looks.get("normal") or looks.get("magic")):
+            return "\n".join(styled(k, head, with_rarity(body, r)) for k, r in (("normal", "Normal"), ("magic", "Magic")))
+        return styled(key, head, body)
 
+    def copies(kind, head, body):
+        """The rules' blocks to put before this one of NeverSink's."""
+        group = group_of(kind, head, body)
+        states = []
+        short = " # " + " ".join(w for w in head.split() if w.startswith(("$type->", "$tier->", "!")))  # what group_of reads
+        actions = "".join(l + "\n" for l in body.splitlines()
+                          if l.split() and l.split()[0] in (*ACTIONS, "SetTextColor"))
+        out = []
+        for region in rules:
+            state = region.state
+            if region.top:
+                continue
+            if (state == "hide" and (kind == "Hide" or group in (None, "top", "special"))
+                    or state == "show" and group != "small"):
+                state = "neversink"  # as NeverSink has it here; it still keeps a wider rule from these items
+            lines = intersect(body, region, region.keep if state == "hide" else ())
+            if lines is None:
+                continue
+            conditions = "".join(f"\t{l}\n" for l in lines)
+            if state == "neversink":
+                out.append(change(kind, short, conditions + actions))
+            elif state == "hide":
+                out.append(shrunk(short, conditions + actions) if show_hidden else hide(short, conditions + actions))
+            elif state == "show":
+                text, back, border, size = LOOKS[region.look]
+                look = looks.get(region.look, {})
+                block = conditions + f"\tSetFontSize {size}\n" + "".join(
+                    f"\t{name} {' '.join(map(str, rgb(color)))} 255\n"
+                    for name, color in (("SetTextColor", text), ("SetBorderColor", border), ("SetBackgroundColor", back))
+                    if color)
+                out.append(f"Show # Nekoro show\n" + set_sound(restyle(block, look, usual_text(region.look, look)),
+                                                                     look, volume))
+            else:
+                out.append(set_sound_block(own_block("always", lines, looks), looks.get("always", {}), volume))
+            states.append((state, region))
+        # a copy as NeverSink has it is needed only before a copy of a wider rule (a category it is in)
+        return [text for i, (text, (state, region)) in enumerate(zip(out, states))
+                if state != "neversink" or any(s != "neversink" and r.key in region.inside and r.key != region.key
+                                               for s, r in states[i + 1:])]
+
+    def each(m):
+        kind, head, body = m.groups()
+        if is_decorator(body):
+            return change(kind, head, body)
+        return "\n".join([*(copies(kind, head, body) if rules else ()), change(kind, head, body)])
+
+    own = top_blocks(rules, looks) + own
     if own:
         own = BLOCK.sub(lambda m: f"{m.group(1)}{m.group(2)}\n" + set_sound(
             m.group(3), looks.get(m.group(2).split()[-1], {}), volume), own) + "\n"
-    return own + BLOCK.sub(change, source)
+    return own + BLOCK.sub(each, source)
+
+
+def set_sound_block(block, look, volume):
+    """set_sound for a whole block with its first line."""
+    first, _, body = block.partition("\n")
+    return f"{first}\n{set_sound(body, look, volume)}"
 
 
 def _read(name):
@@ -502,13 +850,13 @@ def version():
     return _read("version.txt").strip()
 
 
-def make(looks=None, show_hidden=False, volume=100, own="", hidden=(), keep=False, gone=()):
+def make(looks=None, show_hidden=False, volume=100, own="", rules=(), gone=()):
     """Every strictness version: {file name: text}, each with a note on where it comes from and NeverSink's licence."""
     licence = "\n".join(("# " + line).rstrip() for line in _read("LICENSE").strip().splitlines())
     return {name + ".filter": f"{MARK}: saving there again replaces this file.\n"
                               f"# Based on NeverSink's filter for Path of Exile 2, version {version()}, {label}, changed "
                               f"by the program.\n#\n{licence}\n\n"
-                              + build(without(_read(source + ".filter"), gone), looks, show_hidden, volume, own, hidden, keep)
+                              + build(without(_read(source + ".filter"), gone), looks, show_hidden, volume, own, rules)
             for source, label, name in VERSIONS}
 
 

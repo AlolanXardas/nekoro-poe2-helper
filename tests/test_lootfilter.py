@@ -1,5 +1,5 @@
 """Offline checks of the loot filter maker. Run: python -I tests/test_lootfilter.py"""
-import os, re, sys, tempfile
+import os, re, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collections import Counter
 from nekoro import lootfilter as lf
@@ -144,17 +144,21 @@ ITEMS = [("Boots", "Rawhide Boots"), ("Rings", "Sapphire Ring"), ("Bows", "Crude
 OTHER = [("Charms", "Ruby Charm"), ("Life Flasks", "Lesser Life Flask"), ("Waystones", "Waystone (Tier 15)"),
          ("Jewels", "Ruby")]
 seen = Counter()
+EQUIPMENT = ("weapons", "armour", "jewellery")
+hiding = lambda words, keep=(): lf.regions({key: {"state": "hide", "rarity": words, "keep": list(keep)}
+                                            for key in EQUIPMENT})
+KEPT = {"Boots", "Bows", "Body Armours", "Wands"}  # classes whose Hide can keep quality and sockets (not jewellery)
 for name, *_ in lf.VERSIONS:
     source = lf._read(name + ".filter")
-    assert lf.build(source, volume=100, hidden=["x"], keep=True) == source
+    assert lf.build(source, volume=100, rules=()) == source
     heads = {head: lf.group_of(kind, head, body) for kind, head, body in blocks_of(source)}
     for small in (False, True):
         plain = rules(lf.build(source, None, small))
         colored = rules(lf.build(source, {"normal": FULL, "magic": {"size": 20}}, small))
-        for hidden in (["normal"], ["magic"], ["normal", "magic", "rares"]):
-            words = [w for k, w in lf.HIDEABLE if k in hidden]
-            out = rules(lf.build(source, None, small, hidden=hidden))
-            kept = rules(lf.build(source, None, small, hidden=hidden, keep=True))
+        for words in (["Normal"], ["Magic"], ["Normal", "Magic", "Rare"]):
+            hidden = hiding(words)
+            out = rules(lf.build(source, None, small, rules=hidden))
+            kept = rules(lf.build(source, None, small, rules=hiding(words, lf.KEEPS)))
             for area in (1, 20, 60, 66, 80):
                 for rarity in ("Normal", "Magic", "Rare", "Unique"):
                     for item in ITEMS + OTHER:
@@ -163,17 +167,22 @@ for name, *_ in lf.VERSIONS:
                         assert drop(kept, rarity, *item, area) == now
                         for more in ((5, 0), (15, 0), (0, 1), (15, 1)):  # quality, sockets
                             was_more = drop(plain, rarity, *item, area, *more)
-                            assert drop(kept, rarity, *item, area, *more) == was_more
-                            if item in ITEMS and rarity in words:
-                                seen[name, was_more[0] == "Show" and not was_more[2]] += 1
+                            got = drop(kept, rarity, *item, area, *more)
+                            if item[0] in KEPT and rarity in words:  # shown: as NeverSink does, or where it hides
+                                hidden_by_neversink = heads.get(was_more[1]) == "small"
+                                assert got == (("Show", " # Nekoro show", False) if hidden_by_neversink else was_more), (
+                                    name, small, words, rarity, item, area, more, was_more, got)
+                                seen[name, not hidden_by_neversink] += 1
+                            else:
+                                assert got == drop(out, rarity, *item, area, *more), (name, item, rarity, more)
                         if item in ITEMS and rarity in words:
                             special = heads[was[1]] in ("special", "top")
                             gone = now[0] == "Show" and now[2] if small else now[0] == "Hide"  # like other hidden items
-                            assert gone or special and now == was, (name, small, hidden, rarity, item, area, now)
+                            assert gone or special and now == was, (name, small, words, rarity, item, area, now)
                         else:
-                            assert now == was, (name, small, hidden, rarity, item, area, was, now)
+                            assert now == was, (name, small, words, rarity, item, area, was, now)
 
-print("with quality or sockets, shown in full:",
+print("with quality or sockets, shown as NeverSink shows them (the rest in the look of their group):",
       {n: f"{seen[n, True] / (seen[n, True] + seen[n, False]):.0%}" for n, *_ in lf.VERSIONS})
 
 # names a patch took out of the game leave the filter: one of them would keep the game from loading it
@@ -209,28 +218,21 @@ for name, *_ in lf.VERSIONS:
         colored = re.search("Set(Text|Border|Background)Color|SetFontSize", body)
         assert not colored or not lf.is_decorator(body) and lf.group_of(*old) in (None, "small"), head
         assert re.findall("Play.*|Minimap.*", body) == re.findall("Play.*|Minimap.*", old[2])
-    own = lf.build(source, poe, own=lf.list_blocks([{"name": "Rings", "class": True, "show": True}], poe))
-    assert "Color" not in own[:own.index("\n\n")]
+    own = lf.build(source, poe, rules=lf.regions({"Rings": {"state": "highlight"}}))
+    assert own.startswith("Show # Nekoro always") and "Color" not in own[:own.index("\n\n")]
 assert lf.preset_looks("nekoro", {}) == nekoro == lf.clean_looks(nekoro)
 for key, look in nekoro.items():  # everything in it can be read
     shown = lf.preview(key, look)
     print(f"{key:15}", *shown, round(lf.contrast(lf.rgb(shown[0]), lf.rgb(shown[1]) if shown[1] else lf.DARK), 1))
 source = lf._read("1-regular.filter")
 
-# the program's own blocks: the lists, then prices; only names the game knows
+# the program's own blocks: prices; only names the game knows
 bases, classes = lf.known_names()
 assert {"Divine Orb", "Sapphire Ring"} <= bases and "Boots" in classes and not classes & lf.NOT_OFFERED
-lists = [{"name": "Rings", "class": True, "show": False, "rarity": "nmr"},
-         {"name": "Sapphire Ring", "class": False, "show": True, "rarity": "any"},
-         {"name": "Orb of Chance", "show": False}, {"name": 'a" b'}, 5]
-text = lf.list_blocks(lists, {})
-assert [(k, conditions(b)) for k, _, b in blocks_of(text)] == [
-    ("Show", ['BaseType == "Sapphire Ring"']), ("Hide", ['BaseType == "Orb of Chance"']),
-    ("Hide", ['Class == "Rings"', "Rarity Normal Magic Rare"])], text
 values = {"Divine Orb": 1, "Exalted Orb": 0.005, "Chaos Orb": 0.06, "Orb of Chance": 0.3, "Not In Game": 9, "Regal Orb": 0,
           "Uncut Skill Gem (Level 20)": 2, "Uncut Skill Gem (Level 3)": 0.06}
-text += lf.price_blocks(values, 1, 0.1, bases | set(values) - {"Not In Game"}, {"price_mid": {"sound": "none"}})
-got = [(h.split()[-1], conditions(b)) for _, h, b in blocks_of(text)][3:]
+text = lf.price_blocks(values, 1, 0.1, bases | set(values) - {"Not In Game"}, {"price_mid": {"sound": "none"}})
+got = [(h.split()[-1], conditions(b)) for _, h, b in blocks_of(text)]
 assert got == [("price_high", ['BaseType "Uncut Skill Gem"', "GemLevel 20"]), ("price_high", ['BaseType == "Divine Orb"']),
                ("price_high", ['BaseType == "Orb of Chance"', "StackSize >= 4"]),
                ("price_high", ['BaseType == "Chaos Orb"', "StackSize >= 17"]),
@@ -238,11 +240,136 @@ assert got == [("price_high", ['BaseType "Uncut Skill Gem"', "GemLevel 20"]), ("
                ("price_mid", ['BaseType == "Divine Orb" "Orb of Chance"']),
                ("price_mid", ['BaseType == "Chaos Orb"', "StackSize >= 2"]),
                ("price_mid", ['BaseType == "Exalted Orb"', "StackSize >= 20"])], got
-out = lf.build(source, {"price_mid": {"sound": "none"}, "always": {"volume": 100}}, True, 20, text)
-first = blocks_of(out)[:11]
-assert len(blocks_of(out)) == 11 + len(blocks_of(source)) and [k for k, _, _ in first[:3]] == ["Show", "Hide", "Hide"]
-assert "PlayAlertSound 2 300" in first[0][2] and "PlayAlertSound 6 60" in first[3][2] and "Sound" not in first[7][2]
+out = lf.build(source, {"price_mid": {"sound": "none"}}, True, 20, text)
+first = blocks_of(out)[:8]
+assert len(blocks_of(out)) == 8 + len(blocks_of(source))
+assert "PlayAlertSound 6 60" in first[0][2] and "Sound" not in first[4][2]
 assert lf.clean_looks({"gold": {"sound": 17, "volume": 0}, "gems": {"sound": "x.exe"}, "rares": {"sound": True}}) == {}
+
+# the categories: every item in one category at most, names the filter can use
+data = lf.item_data()
+seen_in = Counter(name for node in lf.TREE for leaf in node.leaves() for name in lf.names_in(leaf))
+assert not [n for n, c in seen_in.items() if c > 1], [n for n, c in seen_in.items() if c > 1]
+assert lf.leaf_of("Ruby Charm").key == "Charms" and lf.leaf_of("Divine Orb").key == "orbs" and lf.leaf_of("Nope") is None
+assert lf.NODES["Charms"].rarities == ("Normal", "Magic") and lf.NODES["Rings"].equipment and not lf.NODES["Charms"].equipment
+for node in lf.NODES.values():
+    assert node.children or lf.names_in(node) or node.holds[0] in ("unique", "pattern"), node.key
+    assert node.children or node.look or node.equipment, node.key  # a Show needs a look
+assert len({n.label for n in lf.NODES.values()}) == len(lf.NODES)
+other = lf.regions({"other": {"state": "hide"}})  # flasks by their rarities (never uniques), gold and materials by none
+assert {(r.rarities, r.look) for r in other} == {(("Normal", "Magic"), "flasks"), (None, "materials"), (None, "gold")}
+
+# rules from config.json, and those of 1.3
+assert lf.clean_rules({"Charms": {"state": "hide", "rarity": ["Magic", "Normal"]}, "item:Ruby Charm": {"state": "show"},
+                       "x": {"state": "hide"}, "gold": {"state": "x"}, "item:a\"b": {"state": "hide"}, "Rings": 1,
+                       "weapons": {"state": "hide", "rarity": ["Rare", "Unique"]}}) == {
+    "Charms": {"state": "hide"}, "item:Ruby Charm": {"state": "show"}, "weapons": {"state": "hide"}}
+assert lf.rules_from_old(["normal", "rares"], [{"name": "Rings", "class": True, "show": True, "rarity": "rare"},
+                                              {"name": "Ruby Charm", "class": False, "show": True, "rarity": None},
+                                              {"name": "Orb of Chance", "show": False}, 5]) == {
+    "weapons": {"state": "hide", "rarity": ["Normal", "Rare"]}, "armour": {"state": "hide", "rarity": ["Normal", "Rare"]},
+    "jewellery": {"state": "hide", "rarity": ["Normal", "Rare"]}, "Rings": {"state": "highlight", "rarity": ["Rare"]},
+    "item:Ruby Charm": {"state": "highlight"}, "item:Orb of Chance": {"state": "hide"}}
+assert lf.describe({"state": "hide", "rarity": ["Normal", "Magic"]}) == "Hide normal, magic"
+
+# regions: the most specific first; a Highlight nothing more specific overlaps goes to the top once
+r = lf.regions({"Charms": {"state": "hide"}, "item:Ruby Charm": {"state": "highlight"}})
+assert [(x.state, x.bases or x.classes, x.rarities, x.top) for x in r] == [
+    ("highlight", ("Ruby Charm",), ("Normal", "Magic"), True), ("hide", ("Charms",), ("Normal", "Magic"), False)]
+r = lf.regions({"Charms": {"state": "highlight"}, "item:Ruby Charm": {"state": "hide"}})
+assert [(x.state, x.top) for x in r] == [("hide", False), ("highlight", False)]
+assert lf.regions({"Charms": {"state": "neversink"}}) == [] and lf.regions({"x": 1}) == []
+show = lf.regions({"weapons": {"state": "show", "rarity": ["Normal", "Rare"]}})
+assert {(x.rarities, x.look) for x in show} == {(("Normal",), "normal"), (("Rare",), "rares")}
+axes = lf.regions({"One Hand Axes": {"state": "hide"}})[0]
+assert axes.bases and not axes.classes and "Boarding Hatchet" in axes.bases  # a class the filter does not name
+assert lf.regions({"item:Ruby Charm": {"state": "hide"}}, known={"Divine Orb"}) == []
+assert lf.intersect('\tClass == "Bows" "Charms"\n\tRarity Normal Rare\n\tAreaLevel >= 65\n', r[1]) == [
+    'Class == "Charms"', "Rarity Normal", "AreaLevel >= 65"]
+assert lf.intersect('\tClass == "Bows"\n', r[1]) is None and lf.intersect("\tRarity Rare\n", r[1]) is None
+assert lf.intersect('\tBaseType == "Gold"\n', r[1]) is None  # not a charm: no copy at all
+assert lf.intersect('\tClass "Hand"\n', axes) == ['Class "Hand"', "BaseType == " + lf._quoted(axes.bases),
+                                                "Rarity Normal Magic Rare"]
+assert lf.intersect('\tClass == "Wands"\n', axes) is None
+gems = lf.regions({"uncut_skill": {"state": "hide"}})[0]
+assert lf.intersect('\tBaseType "Uncut Skill Gem"\n\tGemLevel >= 19\n', gems) == ['BaseType "Uncut Skill Gem"', "GemLevel >= 19"]
+assert lf.intersect('\tBaseType "Uncut Spirit Gem"\n', gems) is None
+assert lf.intersect('\tBaseType == "Uncut Skill Gem" "Divine Orb"\n', gems) == ['BaseType == "Uncut Skill Gem"']
+uniques = lf.regions({"uniques": {"state": "hide"}})[0]
+assert lf.intersect('\tRarity Unique\n\tClass == "Rings"\n', uniques) == ['Class == "Rings"', "Rarity Unique"]
+assert lf.intersect('\tClass == "Rings"\n', uniques) is None
+keep = lf.regions({"Boots": {"state": "hide", "keep": ["quality", "sockets"]}})
+assert [(r.state, r.extra, r.keep, r.look) for r in keep] == [("show", ("Quality >= 1",), (), "quality"),
+                                                             ("show", ("Sockets >= 1",), (), "quality"),
+                                                             ("hide", (), ("Quality", "Sockets"), None)]
+assert lf.intersect('\tClass == "Boots"\n\tQuality >= 10\n', keep[2], keep[2].keep) is None
+assert lf.intersect('\tClass == "Boots"\n\tSockets <= 1\n', keep[2], keep[2].keep)[-2:] == ["Quality 0", "Sockets 0"]
+assert lf.intersect('\tClass == "Boots"\n', keep[0])[-1] == "Quality >= 1"
+assert lf.clean_rules({"Rings": {"state": "hide", "keep": ["quality"]}, "Charms": {"state": "hide", "keep": ["sockets",
+                       "quality"]}, "Bows": {"state": "show", "keep": ["quality"]}}) == {
+    "Rings": {"state": "hide"}, "Charms": {"state": "hide", "keep": ["quality"]}, "Bows": {"state": "show"}}
+
+# the rules in the filters, played with items
+CHARMS = [("Charms", "Ruby Charm"), ("Charms", "Topaz Charm"), ("Life Flasks", "Lesser Life Flask")]
+CASES = [  # rules, what they do to an item: (rarity, class, base) -> "hide", "show", "highlight" or None (as NeverSink)
+    ({"Charms": {"state": "hide"}, "item:Ruby Charm": {"state": "highlight"}},
+     lambda r, c, b: None if r not in ("Normal", "Magic") else "highlight" if b == "Ruby Charm" else "hide" if c == "Charms"
+     else None),
+    ({"other": {"state": "hide"}, "Charms": {"state": "neversink"}},
+     lambda r, c, b: "hide" if c == "Life Flasks" and r in ("Normal", "Magic") else None),
+    ({"Rings": {"state": "hide"}, "item:Sapphire Ring": {"state": "show", "rarity": ["Rare"]}},
+     lambda r, c, b: None if r == "Unique" else "show" if b == "Sapphire Ring" and r == "Rare" else "hide" if c == "Rings" else None),
+    ({"uniques": {"state": "hide"}}, lambda r, c, b: "hide" if r == "Unique" and c != "Stackable Currency" else None),
+    ({"uniques": {"state": "show"}, "currency": {"state": "show"}},
+     lambda r, c, b: "show" if r == "Unique" or c == "Stackable Currency" else None),  # currency has no rarity
+    ({"armour": {"state": "highlight", "rarity": ["Magic"]}, "Boots": {"state": "hide"}},
+     lambda r, c, b: "hide" if c == "Boots" and r != "Unique" else "highlight" if c == "Body Armours" and r == "Magic" else None),
+]
+tags = lambda head: head if "Nekoro" in head else " ".join(w for w in head.split() if w.startswith(("$type->", "$tier->", "!")))
+PLAYED = ITEMS + CHARMS + [("Stackable Currency", "Orb of Transmutation"), ("Stackable Currency", "Divine Orb")]
+for name, *_ in lf.VERSIONS:
+    source = lf._read(name + ".filter")
+    plain = rules(lf.build(source))
+    group_by_tags = {tags(head): lf.group_of(kind, head, body) for kind, head, body in blocks_of(source)}
+    for wanted, effect in CASES:
+        text = lf.build(source, rules=lf.regions(wanted))
+        assert len(text) < 1.5 * len(source), (name, wanted, len(text))
+        out = rules(text)
+        for area in (1, 20, 66, 80):
+            for rarity in ("Normal", "Magic", "Rare", "Unique"):
+                for item in PLAYED:
+                    was, now = drop(plain, rarity, *item, area), drop(out, rarity, *item, area)
+                    was, now = (was[0], tags(was[1]), was[2]), (now[0], tags(now[1]), now[2])
+                    does = effect(rarity, *item)
+                    if does == "highlight":
+                        assert now[0] == "Show" and "Nekoro always" in now[1], (name, wanted, rarity, item, area, now)
+                    elif does == "show":
+                        assert now[0] == "Show" and not now[2], (name, wanted, rarity, item, area, now)
+                    elif does == "hide":
+                        assert now[0] == "Hide" or group_by_tags.get(was[1]) in ("top", "special", None) and now == was or (
+                            was[0] == "Hide"), (name, wanted, rarity, item, area, was, now)
+                    else:
+                        assert now == was, (name, wanted, rarity, item, area, was, now)
+print("rules played through all 7 filters")
+
+# a rule on every category at once: only names the game knows, a filter not too big, made quickly
+STATE_KEYS = [state for state, _ in lf.STATES]
+every = {key: {"state": STATE_KEYS[i % 4], "keep": list(lf.KEEPS)} for i, key in enumerate(lf.NODES)}
+every.update({"item:Ruby Charm": {"state": "hide"}, "item:Divine Orb": {"state": "show"}})
+allowed_bases = lf.known_names()[0] | {n for names in lf.item_data()["classes"].values() for n in names}
+for name, *_ in lf.VERSIONS[::3]:
+    source = lf._read(name + ".filter")
+    start = time.time()
+    text = lf.build(source, None, True, 20, "", lf.regions(every))
+    took = time.time() - start
+    for what, exact, names in re.findall(r'^[ \t]+(Class|BaseType) (== )?([^\n]*)', text, re.M):
+        names = set(re.findall(r'"([^"]+)"', names))
+        if exact and what == "Class":
+            assert names <= lf.known_names()[1] | lf.NOT_OFFERED, names - lf.known_names()[1]
+        elif exact:
+            assert names <= allowed_bases, names - allowed_bases
+    print(f"every category ruled, {name}: {len(text) // 1000} kB (NeverSink {len(source) // 1000} kB), {took:.2f} s")
+    assert len(text) < 5 * len(source) and took < 3, (len(text), took)  # far more rules than anyone sets
 
 with tempfile.TemporaryDirectory() as folder:
     sound = os.path.join(folder, "my drop.mp3")
