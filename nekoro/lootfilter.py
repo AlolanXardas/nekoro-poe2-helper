@@ -277,7 +277,14 @@ def built_in(preset):
     if preset != "nekoro":
         return {}
     with open(NEKORO_LOOK, encoding="utf-8") as f:
-        return clean_looks(json.load(f))
+        looks = clean_looks(json.load(f))
+    # every colour set, so each item of a group looks like its example in the Looks tab (NeverSink's own backgrounds
+    # and borders, which differ within a group, showed colours the user could not find there; 2026-12-21)
+    for key in LOOKS:
+        look = looks.setdefault(key, {})
+        for part, color in zip(PARTS, preview(key, look)):  # no background: dark like the game's own label
+            look.setdefault(part, color or ("#%02x%02x%02x" % DARK if part == "back" else "none"))
+    return looks
 
 
 def changes(preset, looks):
